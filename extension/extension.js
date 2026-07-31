@@ -677,8 +677,8 @@ export default class WindowMosaicExtension extends Extension {
         if (overlay && tgt) {
             const iconClone = new Clutter.Clone({
                 source: overlay,
-                x: tgt.x - monitor.x,
-                y: tgt.y - monitor.y,
+                x: overlay.x - monitor.x,
+                y: overlay.y - monitor.y,
             });
             overlay.connectObject('destroy', () => iconClone.destroy(), iconClone);
             wsGroup.add_child(iconClone);
