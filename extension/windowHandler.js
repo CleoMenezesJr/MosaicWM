@@ -850,25 +850,27 @@ export const WindowHandler = GObject.registerClass({
     // normal entrance plays.
     _settleBornSacredInPlace(window, workspace, monitor, isIncomingSacred, hasExistingSacred, otherWindows) {
         if (!isIncomingSacred || otherWindows.length === 0 || hasExistingSacred) return false;
-        // True fullscreen (games, video) keeps the sacred promise; a maximized
-        // frame from restored client state does not.
-        if (window.is_fullscreen()) return false;
 
         const preferredSize = this.tilingManager.getPreferredSize(window);
         const openingSize = WindowState.get(window, 'openingSize');
         // The evaluation can run before onWindowCreated captures the opening
         // size; a maximized frame with no recorded size is the born signal.
         const sizeless = !preferredSize && !openingSize;
-        if (!WindowState.get(window, 'openedMaximized') && !sizeless) return false;
 
         // Until the client acks the unmaximize, a size-less window gets held at
-        // its maximized frame by the next retile, which then overflows.
+        // its maximized frame by the next retile, which then overflows. A fullscreen
+        // one gets isolated instead, and its undo record needs a size to return at.
         if (sizeless)
             this._captureOpeningSize(window, workspace, monitor, true);
 
+        // True fullscreen (games, video) keeps the sacred promise; a maximized
+        // frame from restored client state does not.
+        if (window.is_fullscreen()) return false;
+        if (!WindowState.get(window, 'openedMaximized') && !sizeless) return false;
+
         if (!this._bornSacredFits(window, workspace, monitor, preferredSize, WindowState.get(window, 'openingSize'))) return false;
 
-        Logger.log(`Born-maximized arrival ${window.get_id()} fits at its restored size - unmaximizing in place instead of isolating`);
+        Logger.log(`Born-maximized arrival ${window.get_id()} fits at its restored size; unmaximizing in place instead of isolating`);
         // Marking it born-maximized routes the resulting state flip through the
         // settle path that captures the real size and tiles; the normal entrance
         // claim rides along untouched.

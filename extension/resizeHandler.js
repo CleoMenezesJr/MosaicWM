@@ -266,8 +266,11 @@ export const ResizeHandler = GObject.registerClass({
     // the pending flag below makes calling it twice for the same transition safe.
     // size-change fires BEFORE window-created for new windows, so a window with no
     // preferredSize/openingSize hasn't been through onWindowCreated yet; if it's already
-    // maximized it was born that way and skips isolation.
+    // maximized it was born that way and skips isolation. A missing size alone isn't
+    // proof once creation resolved: a window that went fullscreen before its first map
+    // can stay size-less, and flagging it then swallows every later maximize.
     _detectBornMaximized(window) {
+        if (WindowState.get(window, 'creationResolved')) return false;
         if (!WindowState.get(window, 'preferredSize') &&
             !WindowState.get(window, 'openingSize') &&
             this.windowingManager.isMaximizedOrFullscreen(window)) {
