@@ -2070,7 +2070,7 @@ export const TilingManager = GObject.registerClass({
 
         let bestRows = 1;
         let bestScore = Infinity;
-        let bestOverflow = true; // Start assuming everything overflows
+        let bestOverflow = true;
 
         for (let rows = 1; rows <= windowCount; rows++) {
             const cols = Math.ceil(windowCount / rows);
@@ -2201,10 +2201,8 @@ export const TilingManager = GObject.registerClass({
 
         const windowsForSwaps = edgeTiledWindows.length > 0 ? nonEdgeTiledMetaWindows : meta_windows;
 
-        for (const win of meta_windows) {
-            if (this._windowingManager.isMaximizedOrFullscreen(win))
-                return false;
-        }
+        if (this._holdsSacredWindow(meta_windows, window))
+            return false;
 
         const _windows = this.windowsToDescriptors(windowsForSwaps, current_monitor, window);
 
@@ -2673,9 +2671,9 @@ export const TilingManager = GObject.registerClass({
     }
 
     // A single window never overflows; a maximized/fullscreen sibling always forces it.
-    _determineOverflow(tile_info, workspace_windows) {
+    _determineOverflow(tile_info, workspace_windows, reference) {
         if (workspace_windows.length <= 1) return false;
-        if (workspace_windows.some(w => this._windowingManager.isMaximizedOrFullscreen(w))) return true;
+        if (this._holdsSacredWindow(workspace_windows, reference)) return true;
         return tile_info.overflow;
     }
 
@@ -2800,7 +2798,7 @@ export const TilingManager = GObject.registerClass({
         let tile_info = this._tile(windows, tileArea, dryRun);
         this._activePinnedShape = null;
         this._activePinnedVertical = null;
-        const overflow = this._determineOverflow(tile_info, workspace_windows);
+        const overflow = this._determineOverflow(tile_info, workspace_windows, reference_meta_window);
 
         if (dryRun) return this._dryRunResult(overflow, workspace);
 
@@ -3492,6 +3490,14 @@ export const TilingManager = GObject.registerClass({
         });
     }
 
+    // A reference probed at a candidate size is placed at that size, so its own maximized
+    // frame must not decide the probe.
+    _holdsSacredWindow(metaWindows, reference) {
+        return metaWindows.some(w =>
+            !(w === reference && this._allocationCandidateSize) &&
+            this._windowingManager.isMaximizedOrFullscreen(w));
+    }
+
     // postKey is the key the next pass will build once this result is applied (modes flipped),
     // so the settle retile that follows every apply costs nothing.
     _memoizedAllocation(participants, tileArea, resizingWindowId, workspace = null, remember = true, holdArrangement = false) {
@@ -3715,8 +3721,14 @@ export const TilingManager = GObject.registerClass({
     }
 
     _allocationPool(metaWindows, descriptors, reference, apply) {
-        if (apply || !reference || metaWindows.some(w => w.get_id() === reference.get_id()))
-            return metaWindows;
+        if (apply || !reference) return metaWindows;
+        // A reference already here probed at a candidate size is a mosaic that doesn't exist
+        // either; the fresh array keeps it out of the memo like an added candidate.
+        if (metaWindows.some(w => w.get_id() === reference.get_id())) {
+            if (!this._allocationCandidateSize) return metaWindows;
+            this._placeCandidateDescriptor(reference, descriptors, this._allocationCandidateSize);
+            return [...metaWindows];
+        }
         this._placeCandidateDescriptor(reference, descriptors, this._allocationCandidateSize);
         return [...metaWindows, reference];
     }
