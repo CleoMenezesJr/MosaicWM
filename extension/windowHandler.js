@@ -858,11 +858,15 @@ export const WindowHandler = GObject.registerClass({
         const openingSize = WindowState.get(window, 'openingSize');
         // The evaluation can run before onWindowCreated captures the opening
         // size; a maximized frame with no recorded size is the born signal.
-        const bornMaximized = WindowState.get(window, 'openedMaximized')
-            || (!preferredSize && !openingSize);
-        if (!bornMaximized) return false;
+        const sizeless = !preferredSize && !openingSize;
+        if (!WindowState.get(window, 'openedMaximized') && !sizeless) return false;
 
-        if (!this._bornSacredFits(window, workspace, monitor, preferredSize, openingSize)) return false;
+        // Until the client acks the unmaximize, a size-less window gets held at
+        // its maximized frame by the next retile, which then overflows.
+        if (sizeless)
+            this._captureOpeningSize(window, workspace, monitor, true);
+
+        if (!this._bornSacredFits(window, workspace, monitor, preferredSize, WindowState.get(window, 'openingSize'))) return false;
 
         Logger.log(`Born-maximized arrival ${window.get_id()} fits at its restored size - unmaximizing in place instead of isolating`);
         // Marking it born-maximized routes the resulting state flip through the
