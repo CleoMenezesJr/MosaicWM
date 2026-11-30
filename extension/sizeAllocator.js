@@ -112,7 +112,8 @@ function entriesAt(participants, rates, s, opts) {
 
 // Thumbnails share a single rate, so which clears its threshold first rests on geometry; the newest
 // still must come back first. A thumbnail is never larger than the window at the same pos, so
-// holding one back can't break the fit.
+// holding one back can't break the fit. One with no window range (pLim 0) never comes back while
+// anything shrinks, so it would hold every older one back for good.
 function holdRestoresToRecency(participants, entries) {
     const byId = new Map(entries.map(e => [e.id, e]));
     let blocked = false;
@@ -122,7 +123,7 @@ function holdRestoresToRecency(participants, entries) {
             e.mode = 'thumbnail';
             e.size = sizeFor(p, 'thumbnail', e.pos);
         }
-        if (e.mode === 'thumbnail') blocked = true;
+        if (e.mode === 'thumbnail' && axisOf(p).pLim > 0) blocked = true;
     }
 }
 
