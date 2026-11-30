@@ -294,7 +294,9 @@ export const AnimationsManager = GObject.registerClass({
     }
 
     _applyWithoutAnimation(window, targetRect, { userOp, firstPlacement, onComplete }) {
-        this._stopTranslationTimeline(window.get_id());
+        // A slide in flight keeps running; it eases translation to 0 on whatever frame this
+        // commits. Stopping it parks the actor at its offset while it still reads as animating,
+        // so later retiles skip it as redundant.
         // move_resize_frame is a no-op while the overview is open (Mutter discards it). A window
         // parked while the grid still accepts arrivals has to be visible in it; one that arrives
         // during the exit stays invisible so the cut can run its entrance.
