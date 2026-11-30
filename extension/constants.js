@@ -149,6 +149,13 @@ export const ALLOCATOR_RESIZE_THROTTLE_MS = 100;  // A live resize keeps the las
 // The size allocator bisects its scale; a few px of slack left on the table is imperceptible,
 // so this trades exact-pixel convergence for fewer _tile() probes.
 export const FIT_SCALE_SEARCH_TOLERANCE_PX = 8;
+// A restore at fitting-edge sizes leaves one or two arrangements, rarely the one that keeps
+// windows where they were; this much off every thumbnail opens enough of them up.
+export const RESTORE_THUMBNAIL_SHRINK_CAP_PX = 16;
+export const RESTORE_THUMBNAIL_SHRINK_STEP_PX = 4;
+// Below this much less movement, a shrink costs more than it buys: the thumbnails visibly lose
+// size for a layout that looks the same.
+export const RESTORE_SHRINK_MIN_GAIN_PX = 50;
 export const MINIATURE_ICON_SIZE_PX = 64;     // Same size the Overview uses, so the icon can hand off without resizing
 export const MINIATURE_ICON_FADE_START = 0.5;  // Point in the icon's flight where it starts fading in; a fraction since an interrupted restore shortens the flight
 export const MINIATURE_ICON_FADE_OUT_MS = 90;  // Window is growing back underneath, so the icon has to clear out fast

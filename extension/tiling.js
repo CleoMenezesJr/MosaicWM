@@ -932,7 +932,15 @@ export const TilingManager = GObject.registerClass({
     // Reward a layout that leaves windows near where they already sat, so a retile doesn't
     // shuffle everything for a marginal geometric gain.
     _positionStabilityBonus(tileResult, workArea) {
-        if (!this._positionSnapshot) return 0;
+        const mean = this._meanDisplacement(tileResult);
+        if (mean === null) return 0;
+
+        const maxDiag = Math.hypot(workArea.width, workArea.height);
+        return (1 - Math.min(1, mean / maxDiag)) * POSITION_STABILITY_WEIGHT;
+    }
+
+    _meanDisplacement(tileResult) {
+        if (!this._positionSnapshot) return null;
 
         let totalDisp = 0;
         let count = 0;
@@ -949,11 +957,7 @@ export const TilingManager = GObject.registerClass({
                 count++;
             }
         }
-        if (count === 0) return 0;
-
-        const maxDiag = Math.hypot(workArea.width, workArea.height);
-        const normalized = Math.min(1, totalDisp / (count * maxDiag));
-        return (1 - normalized) * POSITION_STABILITY_WEIGHT;
+        return count === 0 ? null : totalDisp / count;
     }
 
     // Pairs, not level indices: a column inserted at the front renumbers everyone and fakes a regroup.
@@ -1069,9 +1073,12 @@ export const TilingManager = GObject.registerClass({
     _preservingCandidates(windows) {
         if (!this._lastTiledOrder) return [];
 
+        // Tile the restored window like a newcomer: keep every other window's order and try it at
+        // each index, since from six windows up that's the only way to keep everyone near their slot.
+        const moving = this._restoreAnchor?.id;
         const byId = new Map(windows.map(w => [w.id, w]));
-        const kept = this._lastTiledOrder.filter(id => byId.has(id)).map(id => byId.get(id));
-        const known = new Set(this._lastTiledOrder);
+        const kept = this._lastTiledOrder.filter(id => byId.has(id) && id !== moving).map(id => byId.get(id));
+        const known = new Set(this._lastTiledOrder.filter(id => id !== moving));
         const newcomers = windows.filter(w => !known.has(w.id));
 
         if (newcomers.length === 0) return [kept];
@@ -1471,7 +1478,9 @@ export const TilingManager = GObject.registerClass({
     _placersFor(tilingFn, useVerticalShelves, windowCount, settling) {
         // One or two windows have a fixed arrangement, so there is no row count to choose.
         if (windowCount <= 2) return [tilingFn];
-        if (settling) {
+        // A restore picks the arrangement like an arrival does: the layout that keeps everyone
+        // closest is often in the other orientation.
+        if (settling && !this._restoreAnchor) {
             return [...this._shapePreservingPlacers(useVerticalShelves, windowCount),
                 ...this._shelfPlacers(useVerticalShelves, windowCount)];
         }
@@ -2576,66 +2585,49 @@ export const TilingManager = GObject.registerClass({
             Logger.error(`Overflow move failed for ref window: ${e}`));
     }
 
-    // Keep where everyone stood before this pass shrinks someone. The restore that undoes it
-    // needs that layout to aim at; the shrunken one only exists because of the shrink.
-    _rememberLayoutBeforeShrink() {
-        if (!this._settledSnapshot()) return;
-        for (const { window: w } of this._pendingMiniatureWindows ?? []) {
-            if (WindowState.get(w, IS_MINIATURE) || WindowState.get(w, 'layoutBeforeShrink'))
-                continue;
-            WindowState.set(w, 'layoutBeforeShrink', new Map(this._positionSnapshot));
-        }
+    // A miniature never moves its frame; it's drawn scaled at its target, and that's where the
+    // user sees it.
+    _visibleCenter(w) {
+        const tgt = WindowState.get(w, IS_MINIATURE) && WindowState.get(w, MINIATURE_TARGET_POS);
+        const pre = tgt && WindowState.get(w, PRE_MINIATURE_SIZE);
+        const sc = WindowState.get(w, MINIATURE_SCALE);
+        if (pre && sc)
+            return { cx: tgt.x + (pre.width * sc) / 2, cy: tgt.y + (pre.height * sc) / 2 };
+        const f = w.get_frame_rect();
+        return { cx: f.x + f.width / 2, cy: f.y + f.height / 2 };
     }
 
-    // Frames are read before this pass runs, so on the pass that first tiles a new window they
-    // still hold the arrangement of the older, smaller set. Remembering that would let a later
-    // restore resurrect a layout the current windows never had.
-    _settledSnapshot() {
-        const tiled = this._lastGroupAssignment?.ids;
-        if (!tiled || tiled.size !== this._positionSnapshot.size) return false;
-        for (const id of this._positionSnapshot.keys()) {
-            if (!tiled.has(id)) return false;
-        }
-        return true;
-    }
-
-    // Windows that came and went since the shrink keep their live position, so a remembered
-    // layout never resurrects a slot the current set has no window for.
-    _adoptLayoutBeforeShrink(window) {
-        const remembered = WindowState.get(window, 'layoutBeforeShrink');
-        if (!remembered) return;
-        WindowState.remove(window, 'layoutBeforeShrink');
-        let adopted = 0;
-        for (const [id, center] of remembered) {
-            if (!this._positionSnapshot.has(id)) continue;
-            this._positionSnapshot.set(id, center);
-            adopted++;
-        }
-        Logger.log(`[RESTORE ANCHOR] ${window.get_id()}: ${adopted} slots from before the shrink`);
-    }
-
-    // Snapshot positions (for stability scoring), find any restore anchor, and resolve the
-    // pinned composition, all read by the _tile call that follows.
-    _prepareTilePass(meta_windows, windows, workspace) {
+    _snapshotPositions(meta_windows) {
         this._positionSnapshot = new Map();
-        for (const w of meta_windows) {
-            const f = w.get_frame_rect();
-            this._positionSnapshot.set(w.get_id(), { cx: f.x + f.width / 2, cy: f.y + f.height / 2 });
-        }
+        for (const w of meta_windows)
+            this._positionSnapshot.set(w.get_id(), this._visibleCenter(w));
+    }
 
-        this._rememberLayoutBeforeShrink();
-
-        // Pull a just-restored window back toward its old miniature region. The restore path tiles
-        // with a null reference, so find the flagged window among these.
+    // The restore path tiles with a null reference, so search these for the flagged window and
+    // pull it toward its old miniature region.
+    _resolveRestoreAnchor(meta_windows) {
         this._restoreAnchor = null;
         for (const w of meta_windows) {
             const rc = WindowState.get(w, 'restoreAnchorCenter');
             if (rc) {
                 this._restoreAnchor = { id: w.get_id(), cx: rc.cx, cy: rc.cy };
-                this._adoptLayoutBeforeShrink(w);
-                break;
+                return;
             }
         }
+    }
+
+    // Only a restore reads these during allocation (_shrinkForRestore); every other pass keeps
+    // allocating without a snapshot, as the fit probes of 6+ windows would scan another order.
+    _prepareRestoreAllocation(meta_windows) {
+        this._resolveRestoreAnchor(meta_windows);
+        if (this._restoreAnchor) this._snapshotPositions(meta_windows);
+    }
+
+    // Snapshot positions (for stability scoring), find any restore anchor, and resolve the
+    // pinned composition, all read by the _tile call that follows.
+    _prepareTilePass(meta_windows, windows, workspace) {
+        this._snapshotPositions(meta_windows);
+        this._resolveRestoreAnchor(meta_windows);
 
         // Zero-displacement bias makes stability scoring revert explicit drag order; suppress once.
         if (this._skipStabilityForNextTile) {
@@ -2785,6 +2777,7 @@ export const TilingManager = GObject.registerClass({
         const { meta_windows, windows, work_area, monitor, workspace_windows, edgeTiledWindows } = ctx;
 
         const tileArea = this._effectiveTileArea(work_area);
+        this._prepareRestoreAllocation(meta_windows);
         this._runAllocation(meta_windows, windows, tileArea, workspace, reference_meta_window, !dryRun);
 
         this._preapplyPendingMiniSizes(windows);
@@ -3531,7 +3524,8 @@ export const TilingManager = GObject.registerClass({
             previousS: memo?.result.fits ? memo.result.s : null,
             allowRestore: !live,
         });
-        const result = this._pickAllocation(allocate, anyFits, heldFits, participants);
+        const result = this._shrinkForRestore(this._pickAllocation(allocate, anyFits, heldFits, participants),
+            tileArea, workspace, remember);
         const flipped = participants.map(p => ({ ...p, mode: result.entries.get(p.id)?.mode ?? p.mode }));
         if (remember)
             slots.set(slot, { key, postKey: allocationKey(flipped, tileArea), result, at: monotonicNow() });
@@ -3554,6 +3548,67 @@ export const TilingManager = GObject.registerClass({
             const byId = new Map(sizes.map(sz => [sz.id, sz]));
             return !place.call(this, order.map(id => ({ ...byId.get(id) })), area, constants.WINDOW_SPACING).overflow;
         };
+    }
+
+    // Each step runs the same search the pass will, so the layout picked here is the one drawn.
+    _shrinkForRestore(free, tileArea, workspace, remember) {
+        if (!remember || !this._shrinksForRestore(free, workspace)) return free;
+
+        const steps = this._shrinkSteps(free, packingArea(tileArea));
+        if (steps.length === 0) return free;
+
+        const least = Math.min(...steps.map(st => st.moved));
+        const unshrunk = steps[0].px === 0 ? steps[0] : null;
+        const pick = unshrunk && unshrunk.moved - least <= constants.RESTORE_SHRINK_MIN_GAIN_PX
+            ? unshrunk : steps.find(st => st.moved <= least + constants.FIT_SCALE_SEARCH_TOLERANCE_PX);
+        Logger.log(`[RESTORE SHRINK] ${this._restoreAnchor.id}: ${steps.map(st => `${st.px}px=${Math.round(st.moved)}`).join(' ')} -> ${pick.px}px`);
+        return pick.px === 0 ? free : { ...free, entries: pick.entries };
+    }
+
+    // A pin or a drag already decides the arrangement, and a refused restore has nothing to place.
+    // The pass right after a drop ranks without stability, so it wouldn't draw what this picked.
+    _shrinksForRestore(free, workspace) {
+        const anchorId = this._restoreAnchor?.id;
+        return anchorId !== undefined && free.fits && free.entries.size > 2 &&
+            free.entries.get(anchorId)?.mode === 'window' && !this.isDragging &&
+            !this._skipStabilityForNextTile && !this._pinnedComposition.has(workspace);
+    }
+
+    _shrinkSteps(free, area) {
+        const steps = [];
+        for (let px = 0; px <= constants.RESTORE_THUMBNAIL_SHRINK_CAP_PX; px += constants.RESTORE_THUMBNAIL_SHRINK_STEP_PX) {
+            const entries = this._shrunkThumbnails(free.entries, px);
+            const placed = this._rankedPlacement([...entries.values()]
+                .map(e => ({ id: e.id, width: e.size.width, height: e.size.height })), area);
+            const moved = placed.overflow ? null : this._meanDisplacement(placed);
+            if (moved !== null) steps.push({ px, entries, moved });
+        }
+        return steps;
+    }
+
+    _shrunkThumbnails(entries, px) {
+        const out = new Map();
+        for (const [id, e] of entries) {
+            if (px === 0 || e.mode !== 'thumbnail') {
+                out.set(id, e);
+                continue;
+            }
+            const long = Math.max(e.size.width, e.size.height);
+            const k = Math.max(1, long - px) / long;
+            out.set(id, { ...e, size: { width: Math.round(e.size.width * k), height: Math.round(e.size.height * k) } });
+        }
+        return out;
+    }
+
+    // What _tile would place for these sizes, minus the caches it writes.
+    _rankedPlacement(sizes, area) {
+        const vertical = this._orientationFor(sizes, area);
+        const fn = vertical ? this._verticalShelves : this._horizontalShelves;
+        const spacing = constants.WINDOW_SPACING;
+        const placed = this._chooseTileResult(sizes, area, spacing, fn, vertical, false);
+        return placed.overflow
+            ? this._tryOppositeOrientation(sizes, area, spacing, fn, vertical, false, placed)
+            : placed;
     }
 
     // Holding the arrangement is worth a thumbnail shrinking instead of a reorder, never a window
