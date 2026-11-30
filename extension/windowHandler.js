@@ -1052,12 +1052,13 @@ export const WindowHandler = GObject.registerClass({
                 if (signalId) actor.disconnect(signalId);
                 if (timeoutId) this._timeoutRegistry.remove(timeoutId);
 
+                // Placement can unmaximize in place; the notify handler has to see that flip.
+                this.connectWindowSignals(window);
+
                 if (processWindowCallback() === GLib.SOURCE_CONTINUE) {
                     // Gate closed (e.g. wm_class still unset); retry on state changes
                     this._awaitWindowReadiness(window, () => processWindowCallback() === GLib.SOURCE_REMOVE);
                 }
-
-                this.connectWindowSignals(window);
             };
 
             // USE MAPPED SIGNAL: Triggers when the window is added to the scene but before paint.
@@ -1083,9 +1084,9 @@ export const WindowHandler = GObject.registerClass({
             }, 'windowHandler_mapSafety');
         } else {
             // Fallback for non-actor windows (rare in Shell): same signal-driven gate
+            this.connectWindowSignals(window);
             if (processWindowCallback() === GLib.SOURCE_CONTINUE)
                 this._awaitWindowReadiness(window, () => processWindowCallback() === GLib.SOURCE_REMOVE);
-            this.connectWindowSignals(window);
         }
     }
 
