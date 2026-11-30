@@ -35,6 +35,7 @@ export const WindowHandler = GObject.registerClass({
         this._overflowInProgress = false;
         this._windowSignals = new WeakMap(); // WeakMap so signal IDs are released when the window is GC'd
         this._readinessWaiters = new Set();
+        this._focusVerdictWatches = new Map(); // window -> { ids, timeoutId, waiter }
 
         this._shiftLaunches = new Map(); // startup sequence id -> launched .desktop path
         this._windowTracker = Shell.WindowTracker.get_default();
@@ -53,6 +54,11 @@ export const WindowHandler = GObject.registerClass({
             for (const id of waiter.ids) waiter.window.disconnect(id);
         }
         this._readinessWaiters.clear();
+        for (const [window, watch] of this._focusVerdictWatches) {
+            for (const id of watch.ids) window.disconnect(id);
+            watch.waiter?.(false);
+        }
+        this._focusVerdictWatches.clear();
     }
 
     // Some windows aren't identifiable at map time (wm_class can arrive seconds
@@ -648,6 +654,10 @@ export const WindowHandler = GObject.registerClass({
         const overflowedWorkspaces = new Set();
 
         while (this._evaluationQueue.length > 0) {
+            // Still queued while it waits, so a second producer's enqueue dedupes against it.
+            const head = this._evaluationQueue[0].window;
+            if (this._focusVerdictWatches.has(head) && !(await this._awaitFocusVerdict(head)))
+                return;
             let { window, workspace, monitor } = this._evaluationQueue.shift();
             WindowState.remove(window, 'pendingInQueue');
             WindowState.set(window, 'lastEvaluatedAt', monotonicNow());
@@ -675,6 +685,57 @@ export const WindowHandler = GObject.registerClass({
 
         this._isEvaluatingQueue = false;
         this._ext.resizeHandler?.flushQueueDeferredRetiles();
+    }
+
+    // meta_window_show emits 'shown' only once it has focused the window, queued its focus
+    // behind a stage grab or denied it, and every producer of an arrival runs before that.
+    _watchFocusVerdict(window) {
+        const watch = { ids: [], timeoutId: 0, waiter: null };
+        watch.ids.push(window.connect('shown', () =>
+            this._settleFocusVerdict(window, this._readFocusVerdict(window))));
+        watch.ids.push(window.connect('unmanaged', () => this._settleFocusVerdict(window, null)));
+        this._focusVerdictWatches.set(window, watch);
+    }
+
+    _settleFocusVerdict(window, verdict) {
+        const watch = this._focusVerdictWatches.get(window);
+        if (!watch) return;
+        this._focusVerdictWatches.delete(window);
+        for (const id of watch.ids) window.disconnect(id);
+        if (watch.timeoutId) this._timeoutRegistry.remove(watch.timeoutId);
+        if (verdict) {
+            WindowState.set(window, 'focusVerdict', verdict);
+            Logger.log(`Focus verdict for ${window.get_id()}: ${verdict}`);
+        }
+        watch.waiter?.(true);
+    }
+
+    // Resolves false only when the handler is torn down mid-wait.
+    _awaitFocusVerdict(window) {
+        const watch = this._focusVerdictWatches.get(window);
+        if (!watch) return Promise.resolve(true);
+        // Mutter doesn't show a window off the active workspace until the user goes there.
+        if (!window.located_on_workspace(global.workspace_manager.get_active_workspace())) {
+            this._settleFocusVerdict(window, null);
+            return Promise.resolve(true);
+        }
+        return new Promise(resolve => {
+            watch.waiter = resolve;
+            // A window that never shows keeps the arrival rules it had before.
+            watch.timeoutId = this._timeoutRegistry.add(constants.FOCUS_VERDICT_MAX_WAIT_MS, () => {
+                watch.timeoutId = 0;
+                this._settleFocusVerdict(window, null);
+                return GLib.SOURCE_REMOVE;
+            }, 'windowHandler_focusVerdict');
+        });
+    }
+
+    // A stage grab (overview, modal, menu) makes Mutter queue the focus until it ends rather
+    // than deny it; only a denial that overlaps the focus window sets demands-attention.
+    _readFocusVerdict(window) {
+        if (window.has_focus()) return 'granted';
+        if (global.stage.get_grab_actor() && !window.demands_attention) return 'queued';
+        return 'denied';
     }
 
     // Recover from a workspace removed mid-flight (async smart resize can leave index -1),
@@ -985,6 +1046,9 @@ export const WindowHandler = GObject.registerClass({
 
     onWindowCreated(window) {
         this.windowingManager.invalidateWindowsCache();
+        // Only a brand-new window gets a focus verdict; one moved between workspaces also
+        // arrives, but Mutter has nothing to decide about it.
+        this._watchFocusVerdict(window);
 
         // Before any tiling runs, so the window never enters the mosaic
         if (this._takeShiftLaunch(window)) {

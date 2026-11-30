@@ -113,6 +113,7 @@ export const SACRED_RESTORE_SAFETY_TIMEOUT_MS = 1500;
 // New windows emit both window-created and window-added, otherwise evaluating them twice. Skip a
 // re-enqueue if this window was just evaluated.
 export const DUPLICATE_EVALUATION_WINDOW_MS = 300;
+export const FOCUS_VERDICT_MAX_WAIT_MS = 400;
 // Delay this long after a maximize before isolating the window, so a quick maximize/unmaximize
 // toggle never begins the move.
 export const SACRED_ENTER_DEBOUNCE_MS = 200;

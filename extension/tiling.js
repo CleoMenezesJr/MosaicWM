@@ -3400,13 +3400,14 @@ export const TilingManager = GObject.registerClass({
 
     _allocationParticipants(metaWindows, descriptors, tileArea, workspace, reference, resizingWindowId) {
         const mru = this._windowingManager.getMRUOrder(workspace);
+        const focusId = this._focusOwnerId(metaWindows);
         const byId = new Map(descriptors.map(d => [d.id, d]));
         const out = [];
         for (const w of metaWindows) {
             // get_frame_rect on a disposed MetaWindow segfaults libmutter.
             if (!isWindowAlive(w)) continue;
             const d = byId.get(w.get_id());
-            if (d) out.push(this._allocationParticipant(w, d, tileArea, reference, resizingWindowId, mru));
+            if (d) out.push(this._allocationParticipant(w, d, tileArea, reference, resizingWindowId, mru, focusId));
         }
         return out;
     }
@@ -3418,7 +3419,7 @@ export const TilingManager = GObject.registerClass({
             !WindowState.get(w, 'restoringFromMiniature');
     }
 
-    _allocationParticipant(w, d, tileArea, reference, resizingWindowId, mru) {
+    _allocationParticipant(w, d, tileArea, reference, resizingWindowId, mru, focusId) {
         const id = w.get_id();
         const isThumb = !!(WindowState.get(w, IS_MINIATURE) || WindowState.get(w, PENDING_MINIATURE));
         const ref = (isThumb && WindowState.get(w, PRE_MINIATURE_SIZE)) || w.get_frame_rect();
@@ -3431,7 +3432,7 @@ export const TilingManager = GObject.registerClass({
             id,
             mode: isThumb ? 'thumbnail' : 'window',
             fixed: restoring || (!isThumb && this._isFixedParticipant(w, reference, resizingWindowId)),
-            capAtThreshold: !isThumb && this._isCappedParticipant(w, reference),
+            capAtThreshold: !isThumb && this._isCappedParticipant(w, reference, focusId),
             mruRank: mru.get(id) ?? Number.MAX_SAFE_INTEGER,
             current: restoring ? this.getEffectiveWindowSize(w) : { width: d.width, height: d.height },
             natural,
@@ -3480,13 +3481,25 @@ export const TilingManager = GObject.registerClass({
 
     // The pass's own subject (arrival, re-include, sacred return, restore) and the focused window
     // stay windows; the user just asked for one of them.
-    _isCappedParticipant(w, reference) {
+    // A stage grab makes Mutter queue a newcomer's focus until the grab ends, so until then
+    // the window it will land on is the owner, for every pass and not just the arrival's.
+    _focusOwnerId(pool) {
+        const queued = pool.find(w => this._isArrivalPending(w) &&
+            WindowState.get(w, 'focusVerdict') === 'queued' && !w.has_focus());
+        return queued?.get_id() ?? global.display.get_focus_window()?.get_id() ?? null;
+    }
+
+    _isCappedParticipant(w, reference, focusId) {
+        // Mutter refused this newcomer focus, so the user didn't ask for it; not even as the
+        // pass's own subject does it get to push the window they are working in aside.
+        if (this._isArrivalPending(w) && WindowState.get(w, 'focusVerdict') === 'denied')
+            return false;
         return isCappedParticipant({
             id: w.get_id(),
             referenceId: reference?.get_id() ?? null,
             arrivalPending: this._isArrivalPending(w),
             restoringFromMiniature: WindowState.get(w, 'restoringFromMiniature') === true,
-            focusedId: global.display.get_focus_window()?.get_id() ?? null,
+            focusedId: focusId,
         });
     }
 
