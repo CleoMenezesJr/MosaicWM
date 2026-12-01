@@ -8,6 +8,26 @@ const settled = (frame, target) =>
     Math.abs(frame.width - target.width) <= constants.EASE_TARGET_TOLERANCE_PX &&
     Math.abs(frame.height - target.height) <= constants.EASE_TARGET_TOLERANCE_PX;
 
+// The actor spans the buffer, shadow included. Scaling from its corner slides the frame by the
+// shadow times the scale change, so an ack that swaps the buffer makes the frame jump.
+export function pinFrameCorner(window, actor) {
+    const frame = window.get_frame_rect();
+    const buffer = window.get_buffer_rect();
+    if (buffer.width <= 0 || buffer.height <= 0) return;
+    actor.set_pivot_point((frame.x - buffer.x) / buffer.width, (frame.y - buffer.y) / buffer.height);
+}
+
+export function visibleFrameOrigin(window, actor) {
+    const frame = window.get_frame_rect();
+    const buffer = window.get_buffer_rect();
+    const [px, py] = actor.get_pivot_point();
+    const [width, height] = actor.get_size();
+    return {
+        x: actor.x + px * width * (1 - actor.scale_x) + actor.translation_x + (frame.x - buffer.x) * actor.scale_x,
+        y: actor.y + py * height * (1 - actor.scale_y) + actor.translation_y + (frame.y - buffer.y) * actor.scale_y,
+    };
+}
+
 // A Wayland client commits the new size when it can, sometimes well over a second
 // later, so easing the scale to 1 reveals the old buffer at its old size once the ease
 // ends. Scaling to slot/frame instead keeps the slot filled, and each reallocation re-aims.
@@ -51,6 +71,7 @@ export function followResize(window, actor, target, { duration, mode, registry }
         if (frame.width === last.width && frame.height === last.height) return;
         actor.remove_transition('scale-x');
         actor.remove_transition('scale-y');
+        pinFrameCorner(window, actor);
         actor.set_scale(last.width * actor.scale_x / frame.width, last.height * actor.scale_y / frame.height);
         last = frame;
         aim(duration);
@@ -63,9 +84,8 @@ export function followResize(window, actor, target, { duration, mode, registry }
     }, 'resizeFollower_release') ?? null;
 
     aim(duration);
-    // Keeping the scale where the follower left it would draw the window at a stale slot
-    // permanently,
-    // since nothing rebases it once the follower releases.
+    // Keeping the scale where the follower left it pins the window to a stale slot, since
+    // nothing rebases it once the follower releases.
     const cancel = ({ resetScale = false } = {}) => {
         detach();
         if (!resetScale || actor.is_destroyed()) return;

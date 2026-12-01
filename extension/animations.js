@@ -11,7 +11,7 @@ import * as WindowState from './windowState.js';
 import { MINIATURE_ANIM_KIND } from './windowState.js';
 import { getAnimationsEnabled, getSlowDownFactor } from './timing.js';
 import { MosaicConstraints } from './mosaicConstraint.js';
-import { followResize } from './resizeFollower.js';
+import { followResize, pinFrameCorner, visibleFrameOrigin } from './resizeFollower.js';
 import { HOUSE_EASE, REFLOW_EASE } from './easing.js';
 
 import GObject from 'gi://GObject';
@@ -148,7 +148,6 @@ export const AnimationsManager = GObject.registerClass({
     shouldAnimateWindow(window, draggedWindow = null) {
         if (!getAnimationsEnabled()) return false;
         if (Main.overview.visible) return false;
-        // During active resize, position all sibling windows instantly (real-time retile)
         if (this._resizingWindowId !== null) {
             // A leaked id here would quietly stop every window animating, so log it
             Logger.log(`[ANIM-DIAG] shouldAnimate ${window.get_id()}: no ease (resizingWindowId=${this._resizingWindowId})`);
@@ -219,6 +218,7 @@ export const AnimationsManager = GObject.registerClass({
         const currentTy = windowActor.translation_y;
         const currentScaleX = windowActor.scale_x;
         const currentScaleY = windowActor.scale_y;
+        const visibleOrigin = skipScale ? null : visibleFrameOrigin(window, windowActor);
 
         // Triggering remove_all_transitions initiates the prior onStopped(isFinished=false); the
         // check inside the ease callback exits immediately, avoiding duplicate shutdown.
@@ -237,7 +237,7 @@ export const AnimationsManager = GObject.registerClass({
         const animationMode = this._pickAnimationMode({ mode, subtle, firstPlacement });
 
         this._primeAndEase(window, windowActor, targetRect, {
-            currentFrame, currentTx, currentTy, currentScaleX, currentScaleY, slideInOffset,
+            currentFrame, currentTx, currentTy, currentScaleX, currentScaleY, slideInOffset, visibleOrigin,
             userOp, skipScale, effectiveDuration, animationMode, firstPlacement, onComplete, hold, ease,
         });
     }
@@ -245,7 +245,7 @@ export const AnimationsManager = GObject.registerClass({
     // Sets the actor's starting transform (the "no jump" continuity math) and the real
     // frame move together, then hands off to whichever ease path applies.
     _primeAndEase(window, windowActor, targetRect, opts) {
-        const { currentFrame, currentTx, currentTy, currentScaleX, currentScaleY, slideInOffset,
+        const { currentFrame, currentTx, currentTy, currentScaleX, currentScaleY, slideInOffset, visibleOrigin,
             userOp, skipScale, effectiveDuration, animationMode, firstPlacement, onComplete, hold, ease } = opts;
 
         WindowState.set(window, 'isMosaicResizing', true);
@@ -260,11 +260,11 @@ export const AnimationsManager = GObject.registerClass({
 
         const { initialTx, initialTy, initialScaleX, initialScaleY } = this._computeInitialTransform({
             currentFrame, currentTx, currentTy, currentScaleX, currentScaleY, targetRect, slideInOffset,
-            drawnFrame: window.get_frame_rect(),
+            drawnFrame: window.get_frame_rect(), visibleOrigin,
         });
         windowActor.set_translation(initialTx, initialTy, 0);
         if (!skipScale) {
-            windowActor.set_pivot_point(0, 0);
+            pinFrameCorner(window, windowActor);
             windowActor.set_scale(initialScaleX, initialScaleY);
         }
 
@@ -398,13 +398,14 @@ export const AnimationsManager = GObject.registerClass({
         return ANIMATION_MODE;
     }
 
-    _computeInitialTransform({ currentFrame, currentTx, currentTy, currentScaleX, currentScaleY, targetRect, slideInOffset, drawnFrame }) {
-        // idle  (currentTx=0): initialTx = frameX - targetX
-        // moving (currentTx!=0): initialTx = (frameX + currentTx) - targetX  (no jump)
-        // First placement has no prior visual position worth preserving, so start
-        // from the slide-in offset instead of the "no jump" continuity math.
-        const initialTx = slideInOffset ? slideInOffset.x : currentFrame.x + currentTx - targetRect.x;
-        const initialTy = slideInOffset ? slideInOffset.y : currentFrame.y + currentTy - targetRect.y;
+    _computeInitialTransform({ currentFrame, currentTx, currentTy, currentScaleX, currentScaleY, targetRect, slideInOffset, drawnFrame, visibleOrigin }) {
+        // The pivot sits on the frame corner, so translation starts from that corner's drawn
+        // position. A different start makes the hand-off jump. First placement has no earlier
+        // position worth keeping, so it starts from the slide-in offset.
+        const fromX = visibleOrigin?.x ?? currentFrame.x + currentTx;
+        const fromY = visibleOrigin?.y ?? currentFrame.y + currentTy;
+        const initialTx = slideInOffset ? slideInOffset.x : fromX - targetRect.x;
+        const initialTy = slideInOffset ? slideInOffset.y : fromY - targetRect.y;
 
         // Same "no jump" logic, applied to visual size. The scale lands on the buffer still on
         // screen, which only becomes the target once the client acks.
@@ -543,7 +544,7 @@ export const AnimationsManager = GObject.registerClass({
             lastEased = eased;
             const frame = window.get_frame_rect();
             if (frame.width <= 0 || frame.height <= 0) return;
-            windowActor.set_pivot_point(0, 0);
+            pinFrameCorner(window, windowActor);
             windowActor.set_scale(
                 (size.fromW + (size.target.width - size.fromW) * eased) / frame.width,
                 (size.fromH + (size.target.height - size.fromH) * eased) / frame.height);
