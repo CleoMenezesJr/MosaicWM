@@ -248,9 +248,6 @@ export const AnimationsManager = GObject.registerClass({
         const { currentFrame, currentTx, currentTy, currentScaleX, currentScaleY, slideInOffset,
             userOp, skipScale, effectiveDuration, animationMode, firstPlacement, onComplete, hold, ease } = opts;
 
-        const { initialTx, initialTy, initialScaleX, initialScaleY } = this._computeInitialTransform(
-            { currentFrame, currentTx, currentTy, currentScaleX, currentScaleY, targetRect, slideInOffset });
-
         WindowState.set(window, 'isMosaicResizing', true);
         // A pure move applies to the actor's allocation immediately, but a Wayland
         // client only commits a matching buffer for an actual size change some time
@@ -261,6 +258,10 @@ export const AnimationsManager = GObject.registerClass({
         // covered by the scale animation below, which doesn't depend on this.
         MosaicConstraints.moveThenCommit(window, targetRect, userOp);
 
+        const { initialTx, initialTy, initialScaleX, initialScaleY } = this._computeInitialTransform({
+            currentFrame, currentTx, currentTy, currentScaleX, currentScaleY, targetRect, slideInOffset,
+            drawnFrame: window.get_frame_rect(),
+        });
         windowActor.set_translation(initialTx, initialTy, 0);
         if (!skipScale) {
             windowActor.set_pivot_point(0, 0);
@@ -397,7 +398,7 @@ export const AnimationsManager = GObject.registerClass({
         return ANIMATION_MODE;
     }
 
-    _computeInitialTransform({ currentFrame, currentTx, currentTy, currentScaleX, currentScaleY, targetRect, slideInOffset }) {
+    _computeInitialTransform({ currentFrame, currentTx, currentTy, currentScaleX, currentScaleY, targetRect, slideInOffset, drawnFrame }) {
         // idle  (currentTx=0): initialTx = frameX - targetX
         // moving (currentTx!=0): initialTx = (frameX + currentTx) - targetX  (no jump)
         // First placement has no prior visual position worth preserving, so start
@@ -405,10 +406,10 @@ export const AnimationsManager = GObject.registerClass({
         const initialTx = slideInOffset ? slideInOffset.x : currentFrame.x + currentTx - targetRect.x;
         const initialTy = slideInOffset ? slideInOffset.y : currentFrame.y + currentTy - targetRect.y;
 
-        // Same "no jump" logic, applied to visual size: preserves the actor's
-        // current on-screen size if a previous resize ease is still in flight.
-        const initialScaleX = targetRect.width > 0 ? (currentFrame.width * currentScaleX) / targetRect.width : 1;
-        const initialScaleY = targetRect.height > 0 ? (currentFrame.height * currentScaleY) / targetRect.height : 1;
+        // Same "no jump" logic, applied to visual size. The scale lands on the buffer still on
+        // screen, which only becomes the target once the client acks.
+        const initialScaleX = drawnFrame.width > 0 ? (currentFrame.width * currentScaleX) / drawnFrame.width : 1;
+        const initialScaleY = drawnFrame.height > 0 ? (currentFrame.height * currentScaleY) / drawnFrame.height : 1;
 
         return { initialTx, initialTy, initialScaleX, initialScaleY };
     }
@@ -417,9 +418,12 @@ export const AnimationsManager = GObject.registerClass({
     // animateWindow (actor already mapped) or later via runDeferredEntrance,
     // once windowHandler.js confirms the actor is mapped.
     _runEntranceEase(window, windowActor, { initialTx, initialTy, effectiveDuration, animationMode, skipScale, firstPlacement, onComplete, targetRect, ease }) {
+        // On the house curve the size rides the translation timeline, so both land together and
+        // an ack mid-flight only changes which buffer gets stretched.
+        const sharedSize = !skipScale && USE_HOUSE_CURVE;
         // Scale runs on its own subtle ease. EASE_OUT_BACK overshoots past its
         // target and clamps there, and a resize that overshoots reads as a glitch.
-        if (!skipScale) {
+        if (!skipScale && !sharedSize) {
             this._resizeFollowers.set(window.get_id(), followResize(window, windowActor, targetRect, {
                 duration: effectiveDuration, mode: ANIMATION_MODE_SUBTLE, registry: this._timeoutRegistry,
             }));
@@ -448,6 +452,7 @@ export const AnimationsManager = GObject.registerClass({
         if (USE_HOUSE_CURVE) {
             this._easeTranslationWithBezier(window, windowActor, {
                 initialTx, initialTy, effectiveDuration, firstPlacement, onComplete, ease,
+                size: sharedSize ? this._visualSizeLeg(window, windowActor, targetRect) : null,
             });
             return;
         }
@@ -467,7 +472,7 @@ export const AnimationsManager = GObject.registerClass({
     // A Clutter ease only takes an enum curve, so a bezier drives translation from a timeline
     // instead. Everything after the curve (cleanup, redirect, completion) is the same
     // contract the Clutter path signs.
-    _easeTranslationWithBezier(window, windowActor, { initialTx, initialTy, effectiveDuration, firstPlacement, onComplete, ease }) {
+    _easeTranslationWithBezier(window, windowActor, { initialTx, initialTy, effectiveDuration, firstPlacement, onComplete, ease, size = null }) {
         this.animateTranslation(window, windowActor, {
             fromTx: initialTx,
             fromTy: initialTy,
@@ -475,13 +480,41 @@ export const AnimationsManager = GObject.registerClass({
             toTy: 0,
             duration: effectiveDuration,
             ease,
-            onComplete: () => this._finishTranslationEase(window, windowActor, { firstPlacement, onComplete }),
+            size,
+            onComplete: () => {
+                if (size) this._holdSlotUntilAck(window, windowActor, size.target, effectiveDuration);
+                this._finishTranslationEase(window, windowActor, { firstPlacement, onComplete });
+            },
         });
+    }
+
+    _visualSizeLeg(window, windowActor, target) {
+        const frame = window.get_frame_rect();
+        return {
+            fromW: frame.width * windowActor.scale_x,
+            fromH: frame.height * windowActor.scale_y,
+            target,
+        };
+    }
+
+    // The leg already ends on the slot; a client that hasn't acked yet keeps being stretched to
+    // it until its buffer lands.
+    _holdSlotUntilAck(window, windowActor, target, duration) {
+        if (windowActor.is_destroyed()) return;
+        const frame = window.get_frame_rect();
+        const tol = constants.EASE_TARGET_TOLERANCE_PX;
+        if (Math.abs(frame.width - target.width) <= tol && Math.abs(frame.height - target.height) <= tol) {
+            windowActor.set_scale(1, 1);
+            return;
+        }
+        this._resizeFollowers.set(window.get_id(), followResize(window, windowActor, target, {
+            duration, mode: ANIMATION_MODE_SUBTLE, registry: this._timeoutRegistry,
+        }));
     }
 
     // Shared with the miniature path, whose leg ends on the slot rect instead of zero. A takeover
     // stop stays silent; whoever interrupted owns translation from then on.
-    animateTranslation(window, windowActor, { fromTx, fromTy, toTx, toTy, duration, onComplete, ease = null }) {
+    animateTranslation(window, windowActor, { fromTx, fromTy, toTx, toTy, duration, onComplete, ease = null, size = null }) {
         const id = window.get_id();
         this._stopTranslationTimeline(id);
         // A clockless timeline never ticks; binding it to the actor picks up the stage view's clock.
@@ -501,9 +534,29 @@ export const AnimationsManager = GObject.registerClass({
                 fromTx + (toTx - fromTx) * eased,
                 fromTy + (toTy - fromTy) * eased,
                 0);
+            if (size) stretchTo(eased);
         });
+        // Reapplied on allocation too: the ack resizes the actor between ticks, and one frame drawn
+        // with the old scale on the new buffer is the jump this is here to avoid.
+        let lastEased = 0;
+        const stretchTo = eased => {
+            lastEased = eased;
+            const frame = window.get_frame_rect();
+            if (frame.width <= 0 || frame.height <= 0) return;
+            windowActor.set_pivot_point(0, 0);
+            windowActor.set_scale(
+                (size.fromW + (size.target.width - size.fromW) * eased) / frame.width,
+                (size.fromH + (size.target.height - size.fromH) * eased) / frame.height);
+        };
+        const allocId = size ? windowActor.connect('notify::allocation', () => {
+            if (!windowActor.is_destroyed()) stretchTo(lastEased);
+        }) : 0;
+        const dropAlloc = () => {
+            if (allocId && !windowActor.is_destroyed()) windowActor.disconnect(allocId);
+        };
 
         timeline.connect('stopped', (_tl, isFinished) => {
+            dropAlloc();
             if (!isFinished) return; // redirect in progress; new animation owns cleanup
             if (this._translationTimelines.get(id) === timeline) this._translationTimelines.delete(id);
             if (onComplete) onComplete();
