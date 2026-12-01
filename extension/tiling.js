@@ -3506,14 +3506,15 @@ export const TilingManager = GObject.registerClass({
 
     // postKey is the key the next pass will build once this result is applied (modes flipped),
     // so the settle retile that follows every apply costs nothing.
-    _memoizedAllocation(participants, tileArea, resizingWindowId, workspace = null, remember = true, holdArrangement = false) {
+    _memoizedAllocation(participants, tileArea, workspace = null, remember = true, holdArrangement = false) {
         const key = allocationKey(participants, tileArea);
         const slots = this._allocationSlots(workspace);
         const slot = `${tileArea.x},${tileArea.y}`;
         const memo = slots.get(slot);
         // Restoring under a resize grab re-miniaturizes a tick later, so restores wait for release; an
-        // edge preview must show what the drop keeps, restores included.
-        const live = resizingWindowId !== null;
+        // edge preview must show restores the drop keeps. The release pass carries resizingWindowId to hold
+        // animations off, so we check isResizing for the grab.
+        const live = this.isResizing;
         const anyFits = sizes => !this._tile(sizes, tileArea, true).overflow;
         const heldFits = holdArrangement ? this._heldArrangementFits(participants, tileArea) : null;
         if (this._canReuseAllocation(memo, key, live, participants, heldFits ?? anyFits)) return memo.result;
@@ -3772,7 +3773,7 @@ export const TilingManager = GObject.registerClass({
         const participants = this._allocationParticipants(pool, descriptors, tileArea, workspace, reference, resizingWindowId);
         if (participants.length === 0) return null;
 
-        const result = this._memoizedAllocation(participants, tileArea, resizingWindowId, workspace, !hasCandidate,
+        const result = this._memoizedAllocation(participants, tileArea, workspace, !hasCandidate,
             !hasCandidate && this._holdsArrangement(pool, workspace));
         const byId = new Map(participants.map(p => [p.id, p]));
         Logger.log(`[ALLOCATOR] s=${result.s.toFixed(4)} fits=${result.fits} ${[...result.entries.values()]
