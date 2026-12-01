@@ -390,6 +390,7 @@ export const WindowHandler = GObject.registerClass({
 
     _captureAndTile(win, label) {
         if (!isWindowAlive(win)) return;
+        WindowState.remove(win, 'awaitingRestoredSize');
 
         const ws = win.get_workspace();
         const mon = win.get_monitor();
@@ -895,7 +896,7 @@ export const WindowHandler = GObject.registerClass({
 
         if (this._settleBornSacredInPlace(window, workspace, monitor,
             isIncomingSacred, hasExistingSacred, otherWindows)) {
-            return { handled: false };
+            return { handled: true, result: workspace };
         }
 
         if (hasExistingSacred || (isIncomingSacred && otherWindows.length > 0)) {
@@ -935,8 +936,11 @@ export const WindowHandler = GObject.registerClass({
         Logger.log(`Born-maximized arrival ${window.get_id()} fits at its restored size; unmaximizing in place instead of isolating`);
         // Marking it born-maximized routes the resulting state flip through the
         // settle path that captures the real size and tiles; the normal entrance
-        // claim rides along untouched.
+        // claim rides along untouched. The client picks its restored size, and a
+        // pass that tiles it before then commands the estimate, whose late ack
+        // overrides whatever the settle lays out.
         WindowState.set(window, 'openedMaximized', true);
+        WindowState.set(window, 'awaitingRestoredSize', true);
         window.unmaximize();
         return true;
     }

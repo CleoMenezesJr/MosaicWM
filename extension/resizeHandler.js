@@ -427,7 +427,7 @@ export const ResizeHandler = GObject.registerClass({
     _ignoreSizeChange(window, rect) {
         if (!this.windowingManager.isRelated(window)) return true;
         // Windows pending in the evaluation queue haven't been processed yet, so ignore size changes
-        if (WindowState.get(window, 'pendingInQueue')) return true;
+        if (WindowState.get(window, 'pendingInQueue') || WindowState.get(window, 'awaitingRestoredSize')) return true;
         // A thumbnail's frame can still land a resize that was in flight when it shrank. Its new
         // proportions no longer match the slot the layout reserved, so the mosaic lays out again
         // or the desktop and the overview disagree on its size.

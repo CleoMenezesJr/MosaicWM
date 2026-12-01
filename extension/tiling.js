@@ -2162,7 +2162,7 @@ export const TilingManager = GObject.registerClass({
     _eligibleTileWindows(workspace, monitor, window, excludeFromTiling) {
         let meta_windows = this._windowingManager.getMonitorWorkspaceWindows(workspace, monitor)
             .filter(w => !this._windowingManager.isExcluded(w))
-            .filter(w => !WindowState.get(w, 'pendingInQueue'));
+            .filter(w => !WindowState.get(w, 'pendingInQueue') && !WindowState.get(w, 'awaitingRestoredSize'));
 
         if (window && excludeFromTiling) {
             const windowId = window.get_id();
