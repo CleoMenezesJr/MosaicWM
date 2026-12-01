@@ -37,6 +37,7 @@ export const AnimationsManager = GObject.registerClass({
         this._pendingEntranceEases = new Map(); // Window ID -> ease params, for entrances deferred until the actor is mapped
         this._heldReTiling = null; // pass waiting for an unmapped entrant, so push and entrance start together
         this._resizeFollowers = new Map(); // Window ID -> follower keeping a slow client's actor at its slot
+        this._sizeLegs = new Map(); // Window ID -> drops the size leg riding a translation timeline
         this._justEndedDrag = false;
         this._resizingWindowId = null;
         this._timeoutRegistry = null;
@@ -482,8 +483,8 @@ export const AnimationsManager = GObject.registerClass({
             duration: effectiveDuration,
             ease,
             size,
-            onComplete: () => {
-                if (size) this._holdSlotUntilAck(window, windowActor, size.target, effectiveDuration);
+            onComplete: sizeStillOurs => {
+                if (sizeStillOurs) this._holdSlotUntilAck(window, windowActor, size.target, effectiveDuration);
                 this._finishTranslationEase(window, windowActor, { firstPlacement, onComplete });
             },
         });
@@ -535,8 +536,9 @@ export const AnimationsManager = GObject.registerClass({
                 fromTx + (toTx - fromTx) * eased,
                 fromTy + (toTy - fromTy) * eased,
                 0);
-            if (size) stretchTo(eased);
+            if (sizeLeg) stretchTo(eased);
         });
+        let sizeLeg = size;
         // Reapplied on allocation too: the ack resizes the actor between ticks, and one frame drawn
         // with the old scale on the new buffer is the jump this is here to avoid.
         let lastEased = 0;
@@ -546,21 +548,26 @@ export const AnimationsManager = GObject.registerClass({
             if (frame.width <= 0 || frame.height <= 0) return;
             pinFrameCorner(window, windowActor);
             windowActor.set_scale(
-                (size.fromW + (size.target.width - size.fromW) * eased) / frame.width,
-                (size.fromH + (size.target.height - size.fromH) * eased) / frame.height);
+                (sizeLeg.fromW + (sizeLeg.target.width - sizeLeg.fromW) * eased) / frame.width,
+                (sizeLeg.fromH + (sizeLeg.target.height - sizeLeg.fromH) * eased) / frame.height);
         };
-        const allocId = size ? windowActor.connect('notify::allocation', () => {
+        let allocId = sizeLeg ? windowActor.connect('notify::allocation', () => {
             if (!windowActor.is_destroyed()) stretchTo(lastEased);
         }) : 0;
-        const dropAlloc = () => {
+        const dropSize = () => {
+            sizeLeg = null;
             if (allocId && !windowActor.is_destroyed()) windowActor.disconnect(allocId);
+            allocId = 0;
+            if (this._sizeLegs.get(id) === dropSize) this._sizeLegs.delete(id);
         };
+        if (sizeLeg) this._sizeLegs.set(id, dropSize);
 
         timeline.connect('stopped', (_tl, isFinished) => {
-            dropAlloc();
+            const sizeStillOurs = sizeLeg !== null;
+            dropSize();
             if (!isFinished) return; // redirect in progress; new animation owns cleanup
             if (this._translationTimelines.get(id) === timeline) this._translationTimelines.delete(id);
-            if (onComplete) onComplete();
+            if (onComplete) onComplete(sizeStillOurs);
         });
 
         timeline.start();
@@ -884,6 +891,35 @@ export const AnimationsManager = GObject.registerClass({
     _cancelResizeFollower(windowId, opts) {
         this._resizeFollowers.get(windowId)?.cancel(opts);
         this._resizeFollowers.delete(windowId);
+    }
+
+    // From a maximize or fullscreen on, Mutter owns the geometry and the shell's size-change effect
+    // owns the actor's scale; any size still aimed at the old slot squashes the window back into it.
+    // Must run before size-changed, where the shell sets its own scale on the frozen actor.
+    releaseSizeClaim(window) {
+        const id = window.get_id();
+        const pending = this._unstartedEaseParams(window);
+        const dropSize = this._sizeLegs.get(id);
+        if (!dropSize && !this._resizeFollowers.has(id) && pending?.skipScale !== false) return;
+
+        dropSize?.();
+        this._cancelResizeFollower(id);
+        if (pending) pending.skipScale = true;
+        const target = this._animatingTargets.get(id);
+        if (target) target.skipScale = true;
+
+        const actor = window.get_compositor_private();
+        if (!actor || actor.is_destroyed()) return;
+        actor.remove_transition('scale-x');
+        actor.remove_transition('scale-y');
+        actor.set_pivot_point(0, 0);
+        actor.set_scale(1, 1);
+        Logger.log(`[ANIM-DIAG] released size claim of ${id} to a maximize/fullscreen`);
+    }
+
+    _unstartedEaseParams(window) {
+        return this._pendingEntranceEases.get(window.get_id()) ??
+            this._heldReTiling?.entries.find(entry => entry.window === window)?.easeParams ?? null;
     }
 
     _cancelAllResizeFollowers(opts) {

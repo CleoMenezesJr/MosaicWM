@@ -216,6 +216,7 @@ export const WindowHandler = GObject.registerClass({
         // Detect Fullscreen changes, same backup pattern as maximize above.
         ids.push(window.connect('notify::fullscreen', (win) => {
             if (this.windowingManager.isMaximizedOrFullscreen(win)) {
+                this.animationsManager.releaseSizeClaim(win);
                 if (!WindowState.get(win, 'openedMaximized')) {
                     this._ext.resizeHandler.tryEnterSacred(win);
                 }

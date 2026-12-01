@@ -279,6 +279,8 @@ export const ResizeHandler = GObject.registerClass({
 
     onSizeChange = (_, win, mode) => {
         const window = win.meta_window;
+        if (mode === Meta.SizeChange.FULLSCREEN || mode === Meta.SizeChange.MAXIMIZE)
+            this._ext.animationsManager?.releaseSizeClaim(window);
         if (!this.windowingManager.isExcluded(window)) {
             if (mode === Meta.SizeChange.FULLSCREEN || mode === Meta.SizeChange.MAXIMIZE) {
                 this.tryEnterSacred(window);
