@@ -33,6 +33,7 @@ export const ResizeHandler = GObject.registerClass({
         this._lastResizeTime = 0;
         this._lastTileTime = 0;
         this._manualResizeWindowId = null;
+        this._resizeStart = null;
         this._pendingResizeTick = null;
         this._resizeTickCancel = null;
         this._queueDeferredRetiles = [];
@@ -167,6 +168,14 @@ export const ResizeHandler = GObject.registerClass({
         this.tilingManager.isResizing = true;
         this.animationsManager.setResizingWindow(window.get_id());
 
+        const frame = window.get_frame_rect();
+        this._resizeStart = {
+            id: window.get_id(),
+            width: frame.width,
+            height: frame.height,
+            smartTarget: WindowState.get(window, 'targetSmartResizeSize'),
+            restoredTarget: WindowState.get(window, 'targetRestoredSize'),
+        };
         // Always clear pending resize targets so manual resize takes precedence
         WindowState.set(window, 'targetSmartResizeSize', null);
         WindowState.remove(window, 'targetRestoredSize');
@@ -177,6 +186,7 @@ export const ResizeHandler = GObject.registerClass({
     onResizeEnd(window, grabpo, skipTiling) {
         // Keep resizingWindowId set during final retile to prevent animation jiggle
         Logger.log(`Resize ended for window ${window.get_id()}`);
+        if (this._endUntouchedResize(window)) return;
 
         this._manualResizeWindowId = null;
         // The final retile below supersedes any tick still queued; one firing after
@@ -211,6 +221,25 @@ export const ResizeHandler = GObject.registerClass({
 
         // Clear resizing state AFTER final retile to prevent animation jiggle on drop
         this.animationsManager.setResizingWindow(null);
+    }
+
+    // The settle grace a resize end arms would swallow the next real resize for a second, and the
+    // targets cleared on begin were never overridden by the user.
+    _endUntouchedResize(window) {
+        const start = this._resizeStart;
+        this._resizeStart = null;
+        const frame = window.get_frame_rect();
+        if (start?.id !== window.get_id() || frame.width !== start.width || frame.height !== start.height)
+            return false;
+
+        Logger.log(`Resize of ${window.get_id()} ended without a size change; nothing to do`);
+        if (start.smartTarget) WindowState.set(window, 'targetSmartResizeSize', start.smartTarget);
+        if (start.restoredTarget) WindowState.set(window, 'targetRestoredSize', start.restoredTarget);
+        this._manualResizeWindowId = null;
+        this._cancelResizeTick();
+        this.tilingManager.isResizing = false;
+        this.animationsManager.setResizingWindow(null);
+        return true;
     }
 
     _fixEdgeTiledSizesOnResizeEnd(window, zone, grabpo) {
