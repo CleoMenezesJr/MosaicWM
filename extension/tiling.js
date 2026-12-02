@@ -38,6 +38,10 @@ const GROUP_STABILITY_WEIGHT = 150;
 // measured miniature-between-two-columns scene flips at 0.25, so this keeps a margin over it.
 const HOLLOW_CENTER_WEIGHT = 0.3;
 
+function mirrorAxis(on, start, extent) {
+    return on ? (pos, size) => 2 * start + extent - pos - size : pos => pos;
+}
+
 // Every ordered composition of n into 1..n groups (n=3 gives [3],[2,1],[1,2],[1,1,1]).
 // A lazy generator on purpose: the count is 2^(n-1), so callers iterate under a time
 // budget and stop early instead of materializing all of it for a huge window count.
@@ -142,6 +146,10 @@ export const TilingManager = GObject.registerClass({
         this._lastTiledShape = null;
         // The row packing that produced the last horizontal layout, as windows per row
         this._lastTiledRowCounts = null;
+        // Shape and order above follow the placers' build order; this is the mirror over that
+        // build, so replaying both reproduces what is on screen.
+        this._lastTiledMirror = null;
+        this._lastScreenOrder = null;
         // Whether the last committed pass ranked its order; an unranked one (fit check, drag)
         // is whatever arrival order happened to pack, not a settled state worth trusting.
         this._lastTileRanked = false;
@@ -458,8 +466,9 @@ export const TilingManager = GObject.registerClass({
     // The windows that stay put have to hold the order they are on screen, not the stacking
     // order the caller hands over: on a tight layout that one is the composition that does not fit.
     _inTiledOrder(windows) {
-        if (!this._lastTiledOrder) return windows;
-        const rank = new Map(this._lastTiledOrder.map((id, i) => [id, i]));
+        const order = this._lastScreenOrder ?? this._lastTiledOrder;
+        if (!order) return windows;
+        const rank = new Map(order.map((id, i) => [id, i]));
         return [...windows].sort((a, b) =>
             (rank.get(a.id) ?? Infinity) - (rank.get(b.id) ?? Infinity));
     }
@@ -939,7 +948,7 @@ export const TilingManager = GObject.registerClass({
         return (1 - Math.min(1, mean / maxDiag)) * POSITION_STABILITY_WEIGHT;
     }
 
-    _meanDisplacement(tileResult) {
+    _meanDisplacement(tileResult, mirror = null) {
         if (!this._positionSnapshot) return null;
 
         let totalDisp = 0;
@@ -951,13 +960,19 @@ export const TilingManager = GObject.registerClass({
                 const snap = this._restoreAnchor?.id === w.id
                     ? this._restoreAnchor : this._positionSnapshot.get(w.id);
                 if (!snap) continue;
-                const px = (w.targetX ?? level.x) + w.width / 2;
-                const py = (w.targetY ?? level.y) + w.height / 2;
-                totalDisp += Math.hypot(px - snap.cx, py - snap.cy);
+                const c = this._windowCenter(w, level, mirror);
+                totalDisp += Math.hypot(c.x - snap.cx, c.y - snap.cy);
                 count++;
             }
         }
         return count === 0 ? null : totalDisp / count;
+    }
+
+    _windowCenter(w, level, mirror) {
+        const x = (w.targetX ?? level.x) + w.width / 2;
+        const y = (w.targetY ?? level.y) + w.height / 2;
+        if (!mirror) return { x, y };
+        return { x: mirror.x ? mirror.cx - x : x, y: mirror.y ? mirror.cy - y : y };
     }
 
     // Pairs, not level indices: a column inserted at the front renumbers everyone and fakes a regroup.
@@ -1113,7 +1128,7 @@ export const TilingManager = GObject.registerClass({
         return fallback ?? { order: windows, place: placers[0] };
     }
 
-    _findOptimalLayout(windows, workArea, placers) {
+    _findOptimalLayout(windows, workArea, placers, reflect = true) {
         if (windows.length <= 1) return { order: windows, place: placers[0] };
 
         const startTime = monotonicNow();
@@ -1136,10 +1151,67 @@ export const TilingManager = GObject.registerClass({
             if (!best || this._beatsCandidate(s, best)) best = s;
         }
 
+        this._logSearch(windows, scored, placers, settling, startTime);
+
+        const winner = best ? { order: best.perm, place: best.place } : { order: windows, place: placers[0] };
+        return reflect ? this._closestReflection(winner, workArea) : winner;
+    }
+
+    _logSearch(windows, scored, placers, settling, startTime) {
         const elapsed = Math.round(monotonicNow() - startTime);
         Logger.log(`_findOptimalLayout: ${windows.length} windows, ${scored.length / placers.length} orders x ${placers.length} placers, ${scored.length} scored, ${settling ? 'settling' : 'packing'}, ${elapsed}ms${this._restoreAnchor ? ` (restore anchor ${this._restoreAnchor.id})` : ''}`);
+    }
 
-        return best ? { order: best.perm, place: best.place } : { order: windows, place: placers[0] };
+    // Each placer builds one handedness of a shape, and the score cannot tell a layout from its
+    // mirror, so the scan's first hit decided which side the mosaic grew toward.
+    _closestReflection(winner, workArea) {
+        const placed = winner.place.call(this, winner.order, workArea, constants.WINDOW_SPACING);
+        // An overflowing layout hugs one edge, and Mutter clamps it onto its neighbors, so its
+        // positions are ones no window reaches; a mirror based on them is a guess.
+        if (placed.overflow) return winner;
+        const base = this._meanDisplacement(placed);
+        if (base === null) return winner;
+
+        const cx = 2 * workArea.x + workArea.width;
+        const cy = 2 * workArea.y + workArea.height;
+        let pick = null;
+        let bestDisp = base - constants.LAYOUT_REFLECTION_MIN_GAIN_PX;
+        for (const [x, y] of [[true, false], [false, true], [true, true]]) {
+            const disp = this._meanDisplacement(placed, { x, y, cx, cy });
+            if (disp < bestDisp) {
+                bestDisp = disp;
+                pick = { x, y };
+            }
+        }
+        if (!pick) return winner;
+
+        Logger.log(`_findOptimalLayout: reflected${pick.x ? ' x' : ''}${pick.y ? ' y' : ''}, mean move ${Math.round(base)}px -> ${Math.round(bestDisp)}px`);
+        const { place } = winner;
+        return {
+            order: winner.order,
+            place: (order, area, sp) => this._reflectLayout(place.call(this, order, area, sp), area, pick),
+        };
+    }
+
+    // Geometry only: levels keep the build order replay feeds back into a placer; the flips go on
+    // the result so replay can lay the same mirror over that build.
+    _reflectLayout(result, area, flip) {
+        const mx = mirrorAxis(flip.x, area.x, area.width);
+        const my = mirrorAxis(flip.y, area.y, area.height);
+
+        for (const level of result.levels) {
+            for (const w of level.windows) {
+                w.targetX = mx(w.targetX ?? level.x, w.width);
+                w.targetY = my(w.targetY ?? level.y, w.height);
+            }
+            level.x = mx(level.x, level.width);
+            level.y = my(level.y, level.height);
+        }
+
+        const x = flip.x !== !!result.mirror?.x;
+        const y = flip.y !== !!result.mirror?.y;
+        result.mirror = x || y ? { x, y } : null;
+        return result;
     }
 
     // Order-sensitive hash: different input orders must never share a cache entry.
@@ -1294,7 +1366,8 @@ export const TilingManager = GObject.registerClass({
             return literal;
         }
 
-        const winner = this._findOptimalLayout(windows, work_area, [place]);
+        // A mirror would flip the pinned composition on screen, defeating the pin.
+        const winner = this._findOptimalLayout(windows, work_area, [place], false);
         const ranked = winner.place(winner.order, work_area, spacing);
         ranked.recipe = winner;
         ranked.orderOptimized = true;
@@ -1459,18 +1532,26 @@ export const TilingManager = GObject.registerClass({
     // try it alone before opening the density fight. A close leaves a shape that no longer
     // matches the set, hence the slot count check.
     _shapePreservingPlacers(useVerticalShelves, windowCount) {
+        const placer = this._shapePreservingBuild(useVerticalShelves, windowCount);
+        if (!placer) return [];
+        const mirror = this._lastTiledMirror;
+        if (!mirror) return [placer];
+        return [(order, area, sp) => this._reflectLayout(placer.call(this, order, area, sp), area, mirror)];
+    }
+
+    _shapePreservingBuild(useVerticalShelves, windowCount) {
         if (useVerticalShelves) {
             const shape = this._lastTiledShape;
-            if (!shape) return [];
+            if (!shape) return null;
             const slots = shape.reduce((s, col) => s + col.reduce((t, n) => t + n, 0), 0);
-            if (slots !== windowCount) return [];
-            return [(order, area, sp) => this._verticalShelvesFixed(order, area, sp, shape)];
+            if (slots !== windowCount) return null;
+            return (order, area, sp) => this._verticalShelvesFixed(order, area, sp, shape);
         }
 
         const rowCounts = this._lastTiledRowCounts;
-        if (!rowCounts) return [];
-        if (rowCounts.reduce((a, b) => a + b, 0) !== windowCount) return [];
-        return [(order, area, sp) => this._horizontalShelvesWith(order, area, sp, rowCounts)];
+        if (!rowCounts) return null;
+        if (rowCounts.reduce((a, b) => a + b, 0) !== windowCount) return null;
+        return (order, area, sp) => this._horizontalShelvesWith(order, area, sp, rowCounts);
     }
 
     // A settling set competes only inside the shapes of the orientation it already has; a
@@ -2974,10 +3055,24 @@ export const TilingManager = GObject.registerClass({
             ? tile_info.levels.map(lv => lv.rows.map(r => r.windows.length)) : null;
         this._lastTiledRowCounts = !tile_info.vertical
             ? tile_info.levels.map(lv => lv.windows.length) : null;
+        this._lastTiledMirror = tile_info.mirror ?? null;
+        this._lastScreenOrder = this._screenOrder(tile_info);
         this._lastTileRanked = !!tile_info.orderOptimized;
         // Partition rather than the pair set, which is quadratic and fires on every drag retile.
         const partition = tile_info.levels.map(l => `[${l.windows.map(w => w.id).join(',')}]`).join('');
         Logger.log(`[GROUP STABILITY] Recorded ${newGroupAssignment.pairs.size} pairs over ${partition}`);
+    }
+
+    // Placers lay out left to right and top to bottom, so a mirrored pass reads back in reverse
+    // of the build order, along the axes the mirror flipped.
+    _screenOrder({ levels, vertical, mirror }) {
+        if (!mirror) return null;
+        const flip = (list, axis) => (axis ? [...list].reverse() : list);
+        return flip(levels, vertical ? mirror.x : mirror.y).flatMap(level => {
+            if (!vertical) return flip(level.windows, mirror.x);
+            if (!level.rows) return flip(level.windows, mirror.y);
+            return flip(level.rows, mirror.y).flatMap(row => flip(row.windows, mirror.x));
+        }).map(w => w.id);
     }
 
     _positionTiledWindows(workspace, monitor, tile_info, tileArea, meta_windows, reference_meta_window, computedRegions, work_area) {

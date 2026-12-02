@@ -14,6 +14,9 @@ export const DRAG_LAYOUT_TIME_BUDGET_MS = 8;
 // shell load. Sized so four windows always scan fully, both orientations included (24 orders x 6
 // shapes).
 export const LAYOUT_SEARCH_CANDIDATE_BUDGET = 192;
+// A mirrored layout replaces the search's pick when it keeps windows at least this much closer
+// on average; an exact tie leaves that pick alone.
+export const LAYOUT_REFLECTION_MIN_GAIN_PX = 1;
 // A Super+Arrow qualifies as an action only when it moves the focused window's center at least this
 // far in the pressed direction; below it the key is a no-op.
 export const KEYBOARD_RECOMPOSE_MIN_DISPLACEMENT_PX = 20;
