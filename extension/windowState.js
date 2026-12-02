@@ -52,3 +52,6 @@ export const MINIATURE_ANIM_KIND = 'miniatureAnimKind';
 // that places windows must leave these alone: their descriptor already holds the mini's size, so a
 // move_resize_frame would shrink the real frame and the scale would stack atop it.
 export const PENDING_MINIATURE = 'pendingMiniature';
+// Enlarge asked for; every pass grows the window in its preferred shape as far as the held
+// arrangement lets the others make room, until the user resizes it or enlarges another window.
+export const ENLARGED = 'enlarged';

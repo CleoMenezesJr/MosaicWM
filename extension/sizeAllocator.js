@@ -177,6 +177,7 @@ export function allocate({
     restoreMarginPx = constants.MINIATURE_RESTORE_HYSTERESIS_PX,
     slope = constants.ALLOCATOR_MRU_RATE_SLOPE,
     tolerancePx = constants.FIT_SCALE_SEARCH_TOLERANCE_PX,
+    holdHead = true,
 }) {
     // Each extra run (crossing settle, head hold, one-as-window) starts from the s the last one
     // found; they land within a step or two of each other, so the prior answer saves a full search.
@@ -189,7 +190,7 @@ export function allocate({
     const run = pool => settleCrossings(pool, once);
     const free = run(participants);
     if (!free.fits) return free;
-    return holdHeadAtPreferred(participants, run, free) ?? holdOneAsWindow(participants, run, free);
+    return (holdHead && holdHeadAtPreferred(participants, run, free)) || holdOneAsWindow(participants, run, free);
 }
 
 // A window entering thumbnail territory still advanced at its window rate, so the following pass,

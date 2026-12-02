@@ -179,6 +179,8 @@ export const ResizeHandler = GObject.registerClass({
         // Always clear pending resize targets so manual resize takes precedence
         WindowState.set(window, 'targetSmartResizeSize', null);
         WindowState.remove(window, 'targetRestoredSize');
+        // The size the user drags to becomes its new preferred one; Enlarge would keep pulling past it.
+        WindowState.remove(window, WindowState.ENLARGED);
 
         Logger.log(`Tracking resize for window ${window.get_id()}, grabpo=${grabpo}`);
     }

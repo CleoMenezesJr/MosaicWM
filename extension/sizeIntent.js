@@ -12,12 +12,6 @@ export function isFixedParticipant({ id, resizingWindowId, allowsResize, pinned,
     return id === resizingWindowId || (!allowsResize && !pinned) || !reliable;
 }
 
-// The pass's own subject (arrival, re-include, sacred return, restore) and the focused window
-// stay windows; the user just asked for one of them.
-export function isCappedParticipant({ id, referenceId, arrivalPending, restoringFromMiniature, focusedId }) {
-    return id === referenceId || id === focusedId || arrivalPending || restoringFromMiniature;
-}
-
 export function sizeAtLongestSide(refSize, targetPx) {
     const scale = targetPx / Math.max(refSize.width, refSize.height);
     return { width: Math.round(refSize.width * scale), height: Math.round(refSize.height * scale) };

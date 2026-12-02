@@ -15,6 +15,7 @@ import { ComputedLayouts, MosaicModel } from './mosaicModel.js';
 import { MosaicConstraints } from './mosaicConstraint.js';
 import { rectOf } from './mosaicTileGroup.js';
 import {
+    ENLARGED,
     IS_MINIATURE,
     MINIATURE_ANIM_KIND,
     MINIATURE_SCALE,
@@ -27,7 +28,7 @@ import { getMiniatureSize, applyMiniatureActorState, animateMiniatureToTarget } 
 import { isWindowAlive } from './liveness.js';
 import { frameMinSize, frameMaxSize } from './sizeHints.js';
 import { windowSizeBounds } from './sizeBounds.js';
-import { hasReliableSize, isFixedParticipant, isCappedParticipant, sizeAtLongestSide } from './sizeIntent.js';
+import { hasReliableSize, isFixedParticipant, sizeAtLongestSide } from './sizeIntent.js';
 import { getSlowDownFactor, monotonicNow } from './timing.js';
 import { REFLOW_EASE } from './easing.js';
 
@@ -100,12 +101,66 @@ function packingArea(area) {
 // frame is the exception, since it never moves unless a late resize lands.
 function allocationKey(participants, area) {
     const parts = participants.map(p => [
-        p.id, p.mode, p.fixed ? 1 : 0, p.capAtThreshold ? 1 : 0,
+        p.id, p.mode, p.fixed ? 1 : 0, p.capAtThreshold ? 1 : 0, p.enlarged ? 1 : 0,
         p.preferred.width, p.preferred.height, p.min.width, p.min.height, p.threshold.width, p.threshold.height,
         p.fixed ? `${p.current.width}x${p.current.height}` : '',
         p.mode === 'thumbnail' ? `${p.aspectRef.width}x${p.aspectRef.height}` : '',
     ].join(','));
     return `${area.x},${area.y},${area.width},${area.height}|${parts.join(';')}`;
+}
+
+// Grows in the window's own proportions first, so a neighbour boxing in one axis stops it instead
+// of stretching it along the other. Past that, each axis may stretch a little into what's left.
+// Each target is a thunk since the stretch legs start from wherever the previous leg stopped.
+function enlargePath(start, ceiling, aspect, reached) {
+    const ratio = aspect.width / aspect.height;
+    const stretch = 1 + constants.ENLARGE_MAX_STRETCH;
+    const k = Math.min(ceiling.width / aspect.width, ceiling.height / aspect.height);
+    return [
+        () => ({
+            width: Math.max(start.width, Math.round(aspect.width * k)),
+            height: Math.max(start.height, Math.round(aspect.height * k)),
+        }),
+        () => {
+            const size = reached();
+            return { width: Math.max(size.width, Math.min(ceiling.width, Math.round(size.height * ratio * stretch))), height: size.height };
+        },
+        () => {
+            const size = reached();
+            return { width: size.width, height: Math.max(size.height, Math.min(ceiling.height, Math.round(size.width / ratio * stretch))) };
+        },
+    ];
+}
+
+// Null when not even the start fits.
+function largestEnlargedSize(start, ceiling, aspect, fitsAt) {
+    if (!fitsAt(start)) return null;
+    let size = start;
+    const grow = to => {
+        const from = size;
+        if (fitsAt(to)) {
+            size = to;
+            return;
+        }
+        const sizeAt = k => ({
+            width: Math.round(from.width + (to.width - from.width) * k),
+            height: Math.round(from.height + (to.height - from.height) * k),
+        });
+        const span = Math.max(Math.abs(to.width - from.width), Math.abs(to.height - from.height));
+        let lo = 0, hi = 1;
+        while ((hi - lo) * span > constants.FIT_SCALE_SEARCH_TOLERANCE_PX) {
+            const mid = (lo + hi) / 2;
+            if (fitsAt(sizeAt(mid))) {
+                lo = mid;
+                size = sizeAt(mid);
+            } else {
+                hi = mid;
+            }
+        }
+    };
+    for (const to of enlargePath(start, ceiling, aspect, () => size))
+        grow(to());
+    return size;
 }
 
 export const TilingManager = GObject.registerClass({
@@ -3531,14 +3586,13 @@ export const TilingManager = GObject.registerClass({
 
     _allocationParticipants(metaWindows, descriptors, tileArea, workspace, reference, resizingWindowId) {
         const mru = this._windowingManager.getMRUOrder(workspace);
-        const focusId = this._focusOwnerId(metaWindows);
         const byId = new Map(descriptors.map(d => [d.id, d]));
         const out = [];
         for (const w of metaWindows) {
             // get_frame_rect on a disposed MetaWindow segfaults libmutter.
             if (!isWindowAlive(w)) continue;
             const d = byId.get(w.get_id());
-            if (d) out.push(this._allocationParticipant(w, d, tileArea, reference, resizingWindowId, mru, focusId));
+            if (d) out.push(this._allocationParticipant(w, d, tileArea, reference, resizingWindowId, mru));
         }
         return out;
     }
@@ -3550,11 +3604,13 @@ export const TilingManager = GObject.registerClass({
             !WindowState.get(w, 'restoringFromMiniature');
     }
 
-    _allocationParticipant(w, d, tileArea, reference, resizingWindowId, mru, focusId) {
+    // A window shrinks all the way to its minimum and never becomes a thumbnail: capped with the
+    // threshold at min, the allocator's window range covers min..preferred and nothing past it.
+    _allocationParticipant(w, d, tileArea, reference, resizingWindowId, mru) {
         const id = w.get_id();
         const isThumb = !!(WindowState.get(w, IS_MINIATURE) || WindowState.get(w, PENDING_MINIATURE));
         const ref = (isThumb && WindowState.get(w, PRE_MINIATURE_SIZE)) || w.get_frame_rect();
-        const { natural, preferred, min, threshold } = this._windowSizeBounds(w, tileArea);
+        const { natural, preferred, min } = this._windowSizeBounds(w, tileArea);
         // A restore in flight keeps the size its restore pass chose. A later pass (a sibling
         // closing) handing it another one rebases the actor mid-scale-up, which reads as a jump.
         // The restore pass itself (restoringFromMiniature) is the one allowed to pick that size.
@@ -3563,16 +3619,33 @@ export const TilingManager = GObject.registerClass({
             id,
             mode: isThumb ? 'thumbnail' : 'window',
             fixed: restoring || (!isThumb && this._isFixedParticipant(w, reference, resizingWindowId)),
-            capAtThreshold: !isThumb && this._isCappedParticipant(w, reference, focusId),
+            capAtThreshold: true,
+            enlarged: WindowState.get(w, ENLARGED) === true,
+            ceiling: this._enlargeCeiling(w, packingArea(tileArea), d),
             mruRank: mru.get(id) ?? Number.MAX_SAFE_INTEGER,
             current: restoring ? this.getEffectiveWindowSize(w) : { width: d.width, height: d.height },
             natural,
             preferred,
             min,
-            threshold,
+            threshold: min,
             aspectRef: { width: ref.width, height: ref.height },
             floor: sizeAtLongestSide(ref, constants.MINIATURE_TARGET_SIZE_PX),
         };
+    }
+
+    // The largest frame the client accepts inside the area; never below what it has now, so the
+    // search can't read a smaller ceiling as room to shrink.
+    _enlargeCeiling(w, area, current = w.get_frame_rect()) {
+        const max = this.getWindowMaximumSize(w);
+        return {
+            width: Math.max(current.width, Math.min(max?.width || area.width, area.width)),
+            height: Math.max(current.height, Math.min(max?.height || area.height, area.height)),
+        };
+    }
+
+    enlargeCeiling(w) {
+        const area = this._clampedWorkArea(w.get_workspace(), w.get_monitor());
+        return area ? this._enlargeCeiling(w, packingArea(area)) : null;
     }
 
     _windowSizeBounds(w, tileArea) {
@@ -3610,30 +3683,6 @@ export const TilingManager = GObject.registerClass({
         return !!min && !!max && min.width >= max.width && min.height >= max.height;
     }
 
-    // The pass's own subject (arrival, re-include, sacred return, restore) and the focused window
-    // stay windows; the user just asked for one of them.
-    // A stage grab makes Mutter queue a newcomer's focus until the grab ends, so until then
-    // the window it will land on is the owner, for every pass and not just the arrival's.
-    _focusOwnerId(pool) {
-        const queued = pool.find(w => this._isArrivalPending(w) &&
-            WindowState.get(w, 'focusVerdict') === 'queued' && !w.has_focus());
-        return queued?.get_id() ?? global.display.get_focus_window()?.get_id() ?? null;
-    }
-
-    _isCappedParticipant(w, reference, focusId) {
-        // Mutter refused this newcomer focus, so the user didn't ask for it; not even as the
-        // pass's own subject does it get to push the window they are working in aside.
-        if (this._isArrivalPending(w) && WindowState.get(w, 'focusVerdict') === 'denied')
-            return false;
-        return isCappedParticipant({
-            id: w.get_id(),
-            referenceId: reference?.get_id() ?? null,
-            arrivalPending: this._isArrivalPending(w),
-            restoringFromMiniature: WindowState.get(w, 'restoringFromMiniature') === true,
-            focusedId: focusId,
-        });
-    }
-
     // A reference probed at a candidate size is placed at that size, so its own maximized
     // frame must not decide the probe.
     _holdsSacredWindow(metaWindows, reference) {
@@ -3657,18 +3706,110 @@ export const TilingManager = GObject.registerClass({
         const heldFits = holdArrangement ? this._heldArrangementFits(participants, tileArea) : null;
         if (this._canReuseAllocation(memo, key, live, participants, heldFits ?? anyFits)) return memo.result;
 
-        const allocate = fits => sizeAllocator.allocate({
-            participants,
+        const run = (pool, fits) => sizeAllocator.allocate({
+            participants: pool,
             fits,
             previousS: memo?.result.fits ? memo.result.s : null,
             allowRestore: !live,
+            holdHead: false,
         });
+        let coordinated;
+        const allocate = fits => {
+            if (heldFits && participants.some(p => p.enlarged && !p.fixed))
+                coordinated ??= this._coordinatedEnlarge(participants, heldFits, run);
+            return coordinated ?? this._allocateHoldingEnlarged(participants, fits, run);
+        };
         const result = this._shrinkForRestore(this._pickAllocation(allocate, anyFits, heldFits, participants),
             tileArea, workspace, remember);
         const flipped = participants.map(p => ({ ...p, mode: result.entries.get(p.id)?.mode ?? p.mode }));
         if (remember)
             slots.set(slot, { key, postKey: allocationKey(flipped, tileArea), result, at: monotonicNow() });
         return result;
+    }
+
+    // Searched with the neighbours at their minimum, the most they can give up, so each probe is one
+    // placement rather than a whole allocator run (this runs before the first frame). One allocator
+    // run then hands them whatever that size leaves over.
+    // Only a window standing in the enlarged one's way gives up room, the largest of those first and
+    // only as much as each step needs; one off to the side never shrinks just because the neighbours
+    // could. Growth starts from the plain mosaic allocation, which comes from preferred sizes alone,
+    // so no size a past Enlarge left on screen carries over as if it were one.
+    // In the way means shrinking it alone, down to its minimum, would let the step fit.
+    _coordinatedEnlarge(participants, fits, run) {
+        const held = participants.find(p => p.enlarged && !p.fixed);
+        const base = run(participants, fits);
+        if (!base.fits) return null;
+        const sizes = new Map(participants.map(p => [p.id, { ...(p.fixed ? p.current : base.entries.get(p.id).size) }]));
+        const fitsWith = override => fits(participants.map(p => {
+            const sz = override.get(p.id) ?? sizes.get(p.id);
+            return { id: p.id, width: sz.width, height: sz.height };
+        }));
+        if (!fitsWith(new Map())) return null;
+        const yielders = participants.filter(p => p !== held && !p.fixed);
+        const step = constants.ENLARGE_STEP_PX;
+        const shrunk = p => {
+            const cur = sizes.get(p.id);
+            const r = step / Math.max(cur.width, cur.height);
+            const next = {
+                width: Math.max(p.min.width, Math.round(cur.width * (1 - r))),
+                height: Math.max(p.min.height, Math.round(cur.height * (1 - r))),
+            };
+            return next.width < cur.width || next.height < cur.height ? next : null;
+        };
+        const tryStep = candidate => {
+            const before = new Map([...sizes].map(([id, sz]) => [id, { ...sz }]));
+            sizes.set(held.id, candidate);
+            while (!fitsWith(new Map())) {
+                const inWay = yielders.filter(p => shrunk(p) && fitsWith(new Map([[p.id, p.min]])));
+                if (inWay.length === 0) {
+                    before.forEach((sz, id) => sizes.set(id, sz));
+                    return false;
+                }
+                const area = p => sizes.get(p.id).width * sizes.get(p.id).height;
+                const biggest = inWay.reduce((a, b) => (area(b) > area(a) ? b : a));
+                sizes.set(biggest.id, shrunk(biggest));
+            }
+            return true;
+        };
+        const growTo = to => {
+            const from = { ...sizes.get(held.id) };
+            const n = Math.ceil(Math.max(Math.abs(to.width - from.width), Math.abs(to.height - from.height)) / step);
+            for (let i = 1; i <= n; i++) {
+                const k = i / n;
+                const candidate = {
+                    width: Math.round(from.width + (to.width - from.width) * k),
+                    height: Math.round(from.height + (to.height - from.height) * k),
+                };
+                if (!tryStep(candidate)) return;
+            }
+        };
+        const start = { ...sizes.get(held.id) };
+        for (const to of enlargePath(start, held.ceiling, held.natural, () => sizes.get(held.id)))
+            growTo(to());
+        const grown = sizes.get(held.id);
+        Logger.log(`[ENLARGE] coordinated ${held.id} -> ${grown.width}x${grown.height}; ${yielders.map(p => `${p.id}:${sizes.get(p.id).width}x${sizes.get(p.id).height}`).join(' ')}`);
+        return {
+            fits: true,
+            s: 0,
+            entries: new Map(participants.map(p => [p.id, { id: p.id, mode: 'window', size: sizes.get(p.id), pos: null }])),
+        };
+    }
+
+    _allocateHoldingEnlarged(participants, fits, run) {
+        const held = participants.find(p => p.enlarged && !p.fixed);
+        if (!held) return run(participants, fits);
+        // The frame on screen is whatever the shrink squeezed it into; the preferred size is the
+        // shape the window was given, and Enlarge never writes over it.
+        const size = largestEnlargedSize(held.current, held.ceiling, held.natural, sz => fits(participants.map(p => {
+            const s = p === held ? sz : (p.fixed ? p.current : p.min);
+            return { id: p.id, width: s.width, height: s.height };
+        })));
+        if (!size) return run(participants, fits);
+        // Pinning min and preferred to one size makes the allocator place the window at it while the
+        // rest share the shrink. Fixed won't do: a fixed window keeps the frame it already has.
+        const result = run(participants.map(p =>
+            (p === held ? { ...p, preferred: size, min: size, threshold: size } : p)), fits);
+        return result.fits ? result : run(participants, fits);
     }
 
     // A settling pass lays out the arrangement on screen first, so sizes that only fit some other
@@ -3756,6 +3897,8 @@ export const TilingManager = GObject.registerClass({
         const free = allocate(anyFits);
         if (!heldFits) return free;
         const held = allocate(heldFits);
+        // Enlarge grows a window in place; a reorder would be a different request.
+        if (held.fits && participants.some(p => p.enlarged)) return held;
         const tolerance = constants.FIT_SCALE_SEARCH_TOLERANCE_PX;
         const beatsHeld = participants.some(p => {
             const f = free.entries.get(p.id);
@@ -3839,12 +3982,31 @@ export const TilingManager = GObject.registerClass({
     _applyAllocatedWindowSize(w, p, size) {
         const near = (a, b) => a && Math.abs(a.width - b.width) <= 2 && Math.abs(a.height - b.height) <= 2;
         const d = { window: w, current: p.preferred };
+        // Past natural is still a size the mosaic picked; left unconstrained, the client's ack
+        // reads as its own resize and becomes the preferred size.
+        if (p.enlarged && (size.width > p.natural.width + 2 || size.height > p.natural.height + 2)) {
+            if (!near(WindowState.get(w, 'targetSmartResizeSize'), size)) this._applyPlainShrink(w, d, size);
+            return false;
+        }
         if (this._applyGrowBack(w, d, size)) return true;
         // Against natural, since a preferred clamped to the area still leaves the frame past it.
-        if (size.width >= p.natural.width - 2 && size.height >= p.natural.height - 2) return false;
+        if (size.width >= p.natural.width - 2 && size.height >= p.natural.height - 2) {
+            this._releaseEnlargedSize(w, p.natural);
+            return false;
+        }
         if (near(WindowState.get(w, 'targetSmartResizeSize'), size) || near(w.get_frame_rect(), size)) return false;
         this._applyPlainShrink(w, d, size);
         return false;
+    }
+
+    // Only a frame past natural was enlarged; a constrained one below it is a shrink this branch
+    // never owned.
+    _releaseEnlargedSize(w, natural) {
+        if (!WindowState.get(w, 'isConstrainedByMosaic')) return;
+        const frame = w.get_frame_rect();
+        if (frame.width <= natural.width + 2 && frame.height <= natural.height + 2) return;
+        WindowState.set(w, 'isConstrainedByMosaic', false);
+        WindowState.set(w, 'targetSmartResizeSize', null);
     }
 
     _applyAllocatedThumbnail(w, p, size) {

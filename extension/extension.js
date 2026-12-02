@@ -14,6 +14,8 @@ import * as Workspace from 'resource:///org/gnome/shell/ui/workspace.js';
 import * as WorkspaceAnimation from 'resource:///org/gnome/shell/ui/workspaceAnimation.js';
 import * as Screenshot from 'resource:///org/gnome/shell/ui/screenshot.js';
 import * as WindowPreviewModule from 'resource:///org/gnome/shell/ui/windowPreview.js';
+import * as WindowMenu from 'resource:///org/gnome/shell/ui/windowMenu.js';
+import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 
 import { WindowingManager } from './windowing.js';
 import * as constants from './constants.js';
@@ -36,7 +38,7 @@ import { DragHandler } from './dragHandler.js';
 import { ResizeHandler } from './resizeHandler.js';
 import { MiniatureManager } from './miniature.js';
 import * as WindowState from './windowState.js';
-import { IS_MINIATURE, MINIATURE_SCALE, MINIATURE_EXT_LEFT, MINIATURE_EXT_TOP, MINIATURE_TARGET_POS, MINIATURE_OVERLAY } from './windowState.js';
+import { ENLARGED, IS_MINIATURE, MINIATURE_SCALE, MINIATURE_EXT_LEFT, MINIATURE_EXT_TOP, MINIATURE_TARGET_POS, MINIATURE_OVERLAY } from './windowState.js';
 import { MosaicIndicator } from './quickSettings.js';
 
 export default class WindowMosaicExtension extends Extension {
@@ -339,6 +341,7 @@ export default class WindowMosaicExtension extends Extension {
         this._overrideConflictingKeybindings();
 
         this._injectionManager = new InjectionManager();
+        this._injectEnlargeMenuItem();
 
         // Patch MonitorGroup._init to fix miniature clone positions and scale.
         //
@@ -855,6 +858,50 @@ export default class WindowMosaicExtension extends Extension {
         this._dndActive = false;
         this._dndScheduleRestore?.cancel();
         this._dndPendingWindowId = null;
+    }
+
+    _injectEnlargeMenuItem() {
+        const extension = this;
+        this._injectionManager.overrideMethod(WindowMenu.WindowMenu.prototype, '_buildMenu', originalMethod => {
+            return function (window) {
+                originalMethod.call(this, window);
+                const item = new PopupMenu.PopupMenuItem('Enlarge');
+                // WindowMenu.addAction reserves the ornament slot on every entry; without it the label sits left of the rest.
+                item.setOrnament(PopupMenu.Ornament.NONE);
+                item.connect('activate', () => extension._enlarge(window));
+                item.setSensitive(extension._canEnlarge(window));
+                // Right after Maximize/Restore, the other entry about the window's size.
+                this.addMenuItem(item, 3);
+            };
+        });
+    }
+
+    _canEnlarge(window) {
+        const workspace = window.get_workspace();
+        const wm = this.windowingManager;
+        if (!workspace || !this.isMosaicEnabledForWorkspace(workspace)) return false;
+        if (!wm.isRelated(window) || wm.isExcluded(window) || wm.isMaximizedOrFullscreen(window)) return false;
+        if (!window.allows_resize()) return false;
+        const target = this.tilingManager.enlargeCeiling(window);
+        if (!target) return false;
+        const frame = window.get_frame_rect();
+        const tolerance = constants.FIT_SCALE_SEARCH_TOLERANCE_PX;
+        return target.width - frame.width > tolerance || target.height - frame.height > tolerance;
+    }
+
+    // One per workspace: two windows both claiming all the room would just split it between them,
+    // which is what the mosaic already does without either.
+    _enlarge(window) {
+        const tiling = this.tilingManager;
+        if (!isWindowAlive(window) || tiling.isDragging || tiling.isResizing) return;
+        if (!this._canEnlarge(window)) return;
+        const workspace = window.get_workspace();
+        for (const w of workspace.list_windows())
+            WindowState.remove(w, ENLARGED);
+        WindowState.set(window, ENLARGED, true);
+        Logger.log(`[ENLARGE] ${window.get_id()} toward ${JSON.stringify(tiling.enlargeCeiling(window))}`);
+        tiling.invalidateLayoutCache();
+        tiling.tileWorkspaceWindows(workspace, null, window.get_monitor(), true);
     }
 
     _setupKeybindings() {

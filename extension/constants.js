@@ -170,3 +170,5 @@ export const DND_MINIATURE_RESTORE_DELAY_MS = 400;  // Dwell time over a miniatu
 // Compact the per-workspace swap history into a single canonical order op
 // once it grows past this many entries (keeps replay cost bounded)
 export const SWAP_OPS_COMPACT_THRESHOLD = 8;
+export const ENLARGE_MAX_STRETCH = 0.2;  // How far past its own proportions an enlarged window may stretch an axis
+export const ENLARGE_STEP_PX = 16;  // Growth per step of a coordinated Enlarge; each step lets the windows in the way give up that much
