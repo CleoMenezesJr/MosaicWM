@@ -2674,8 +2674,10 @@ export const TilingManager = GObject.registerClass({
         const sc = WindowState.get(w, MINIATURE_SCALE);
         if (pre && sc)
             return { cx: tgt.x + (pre.width * sc) / 2, cy: tgt.y + (pre.height * sc) / 2 };
-        const f = w.get_frame_rect();
-        return { cx: f.x + f.width / 2, cy: f.y + f.height / 2 };
+        // Not the frame: with the overview open Mutter drops our moves, so each window reports
+        // where it sat before the overview opened, and a new one reports where it appeared.
+        const r = MosaicModel.geometryOf(w);
+        return { cx: r.x + r.width / 2, cy: r.y + r.height / 2 };
     }
 
     _snapshotPositions(meta_windows) {
