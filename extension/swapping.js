@@ -280,7 +280,7 @@ export const SwappingManager = GObject.registerClass({
             this._tilingManager.pinComposition(workspace, best.shape, best.order, best.vertical);
             this._tilingManager.invalidateLayoutCache();
             this._tilingManager.tileWorkspaceWindows(workspace, null, monitor, false);
-            Logger.log(`Recomposed to [${best.shape.join(',')}] moving ${window.get_id()} ${direction}`);
+            Logger.log(`Recomposed to [${best.shape.join(',')}] moving ${window.get_id()} ${direction}: passed=${best.passed} moved=${Math.round(best.displacement)}px others=${Math.round(best.othersMoved)}px`);
             return true;
         }
         // Recompose is the full mosaic keyboard action; when nothing moves that way, do nothing

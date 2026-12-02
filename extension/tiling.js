@@ -38,6 +38,17 @@ const GROUP_STABILITY_WEIGHT = 150;
 // measured miniature-between-two-columns scene flips at 0.25, so this keeps a margin over it.
 const HOLLOW_CENTER_WEIGHT = 0.3;
 
+function rectCenter(r) {
+    return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+}
+
+// Two windows block each other when they overlap across the axis of travel.
+function sharesLane(a, b, axis) {
+    const cross = axis === 'x' ? 'y' : 'x';
+    const span = axis === 'x' ? 'height' : 'width';
+    return Math.abs(rectCenter(a)[cross] - rectCenter(b)[cross]) < (a[span] + b[span]) / 2;
+}
+
 function mirrorAxis(on, start, extent) {
     return on ? (pos, size) => 2 * start + extent - pos - size : pos => pos;
 }
@@ -699,18 +710,21 @@ export const TilingManager = GObject.registerClass({
         const focused = descriptors.find(w => w.id === focusedWindow.get_id());
         if (!focused) return null;
         const others = this._inTiledOrder(descriptors.filter(w => w.id !== focusedWindow.get_id()));
-        const f0 = focusedWindow.get_frame_rect();
         const sign = direction === 'right' || direction === 'down' ? 1 : -1;
         const axis = direction === 'left' || direction === 'right' ? 'x' : 'y';
-        const originCenter = axis === 'x' ? f0.x + f0.width / 2 : f0.y + f0.height / 2;
+
+        const current = new Map(meta_windows.map(mw => [mw.get_id(), rectCenter(MosaicModel.geometryOf(mw))]));
+        if (!current.has(focused.id)) return null;
 
         return this._searchRecomposition({
             focusedId: focusedWindow.get_id(), focused, others, workArea, useVertical,
-            n, sign, axis, originCenter, startTime,
+            n, sign, axis, current, startTime,
         });
     }
 
-    _searchRecomposition({ focusedId, focused, others, workArea, useVertical, n, sign, axis, originCenter, startTime }) {
+    // One press is one step: the candidate passing the fewest neighbors wins, so you can
+    // reach a middle slot.
+    _searchRecomposition({ focusedId, focused, others, workArea, useVertical, n, sign, axis, current, startTime }) {
         const spacing = constants.WINDOW_SPACING;
         let best = null;
 
@@ -723,16 +737,43 @@ export const TilingManager = GObject.registerClass({
                 ordered.splice(pos, 0, focused);
                 const result = this._placeByShape(ordered, workArea, spacing, shape, useVertical);
                 if (result.overflow) continue;
-                const positions = this._extractLayoutPositions(result);
-                const fp = positions.find(p => p.id === focusedId);
-                if (!fp) continue;
-                const center = axis === 'x' ? fp.x + fp.width / 2 : fp.y + fp.height / 2;
-                const disp = sign * (center - originCenter);
-                if (disp >= constants.KEYBOARD_RECOMPOSE_MIN_DISPLACEMENT_PX && (!best || disp > best.displacement))
-                    best = { shape, order: ordered.map(w => w.id), displacement: disp, vertical: useVertical };
+                const step = this._recompositionStep(this._extractLayoutPositions(result), focusedId, sign, axis, current);
+                if (step && (!best || this._smallerStep(step, best)))
+                    best = { ...step, shape, order: ordered.map(w => w.id), vertical: useVertical };
             }
         }
         return best;
+    }
+
+    _recompositionStep(positions, focusedId, sign, axis, current) {
+        const fp = positions.find(p => p.id === focusedId);
+        if (!fp) return null;
+        const from = current.get(focusedId);
+        const to = rectCenter(fp);
+        const displacement = sign * (to[axis] - from[axis]);
+        if (displacement < constants.KEYBOARD_RECOMPOSE_MIN_DISPLACEMENT_PX) return null;
+
+        // A neighbor is passed when it starts ahead by a margin and ends behind by that margin,
+        // so joining its column or a recentering shift isn't a step past it. Without the lane
+        // check, a window in the next column counts on an up/down press.
+        const margin = constants.KEYBOARD_RECOMPOSE_MIN_DISPLACEMENT_PX;
+        let passed = 0, othersMoved = 0;
+        for (const p of positions) {
+            const was = current.get(p.id);
+            if (p.id === focusedId || !was) continue;
+            const now = rectCenter(p);
+            if (sharesLane(p, fp, axis) && sign * (was[axis] - from[axis]) > margin && sign * (now[axis] - to[axis]) < -margin) passed++;
+            othersMoved += Math.hypot(now.x - was.x, now.y - was.y);
+        }
+        return { passed, othersMoved, displacement };
+    }
+
+    // A candidate that overtakes nobody ranks last, even when it moved that way.
+    _smallerStep(a, b) {
+        const rank = s => (s.passed === 0 ? Infinity : s.passed);
+        if (rank(a) !== rank(b)) return rank(a) < rank(b);
+        if (a.othersMoved !== b.othersMoved) return a.othersMoved < b.othersMoved;
+        return a.displacement < b.displacement;
     }
 
     _swapElements(array, id1, id2) {
