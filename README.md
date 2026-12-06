@@ -41,7 +41,6 @@ The principle behind both: you shouldn't have to think about window management. 
 
 ## Known limitations
 
-- **Touch drag does not tile.** Mutter does not expose the drag position to extensions, so the extension cannot tell where your finger is. It detects touch drags and skips edge tiling rather than guessing wrong. Fixing it properly needs a small addition to Mutter.
 - **Multi-monitor needs a specific setting.** It requires *Workspaces on all displays* (Settings → Multitasking). *Workspaces on primary display only* is not supported yet ([#30](https://github.com/CleoMenezesJr/MosaicWM/issues/30)).
 - **No preferences UI.** Keyboard shortcuts can only be changed with `gsettings`. Quick Settings covers the mosaic toggles and nothing else. This is deliberate for now, see below.
 - Drag and drop inside the Overview has rough edges.
@@ -53,9 +52,8 @@ Priority order:
 
 1. **Getting the default behaviour right, before adding any preferences.** A preference added too early freezes a decision before testing validates it and leaves you supporting that decision. Testing should tell us which knobs deserve to exist.
 2. **Real multi-monitor support**, including *Workspaces on primary display only*, so I can drop the experimental label.
-3. **Touch support**, which needs a small addition to Mutter: a way for extensions to read the position of an in-progress window drag. Mutter tracks the number internally; JavaScript cannot reach it.
-4. **The region model in Mutter, and the mosaic itself in GNOME Shell.** This is the actual destination. The extension exists to make the case with something people have used.
-5. **Preferences in GNOME Settings**, after point 1.
+3. **The region model in Mutter, and the mosaic itself in GNOME Shell.** This is the actual destination. The extension exists to make the case with something people have used.
+4. **Preferences in GNOME Settings**, after point 1.
 
 ## Installation
 
@@ -78,7 +76,7 @@ For everyday use rather than development, set `const DEBUG = false;` in `extensi
 There is nothing to configure. Once enabled:
 
 - Opening a window tiles it into the mosaic.
-- Dragging a window reorders it, or tiles it to a half or quarter if you drag to an edge.
+- Dragging a window with a mouse or touchscreen reorders it, or tiles it to a half or quarter if you drag to an edge.
 - Dragging a window onto another swaps the two.
 - Maximizing or going fullscreen moves the window to its own workspace.
 - Minimizing takes a window out of the mosaic.

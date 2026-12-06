@@ -927,7 +927,7 @@ export const EdgeTilingManager = GObject.registerClass({
         place(conversion.window, { x: convertedRect.x, y: partnerY, width: convertedRect.width, height: partnerFinal });
     }
 
-    removeTile(window, callback = null, placeAtCursor = false) {
+    removeTile(window, callback = null, grabPosition = null) {
         const winId = window.get_id();
         const savedState = WindowState.get(window, 'edgeTilingState');
 
@@ -975,7 +975,7 @@ export const EdgeTilingManager = GObject.registerClass({
             window.unmaximize();
         }
 
-        this._restoreFrameAfterUntile(window, savedWidth, savedHeight, placeAtCursor);
+        this._restoreFrameAfterUntile(window, savedWidth, savedHeight, grabPosition);
 
         if (callback) {
             this._timeoutRegistry.add(constants.RETILE_DELAY_MS, () => {
@@ -1060,16 +1060,15 @@ export const EdgeTilingManager = GObject.registerClass({
         if (adjacentState) adjacentState.zone = fullZone;
     }
 
-    _restoreFrameAfterUntile(window, savedWidth, savedHeight, placeAtCursor) {
+    _restoreFrameAfterUntile(window, savedWidth, savedHeight, grabPosition) {
         // Bring back the pre-tiling size unchanged. Whether it still fits is the mosaic's call, and
         // it
         // shrinks or miniaturizes accordingly; shrinking early here would lose the size for good.
         let restoredX;
         let restoredY;
-        if (placeAtCursor) {
-            const [cursorX, cursorY] = global.get_pointer();
-            restoredX = cursorX - (savedWidth / 2);
-            restoredY = cursorY - 20;
+        if (grabPosition) {
+            restoredX = grabPosition.x - (savedWidth / 2);
+            restoredY = grabPosition.y - 20;
         } else {
             // Only the window under the pointer belongs at the cursor. A dependent or
             // swapped-out tile doesn't, so it grows in place and lets the mosaic ease it into

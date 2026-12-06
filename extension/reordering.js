@@ -3,7 +3,6 @@
 // Window reordering via drag and drop
 
 import * as Logger from './logger.js';
-import { TileZone } from './constants.js';
 
 import GObject from 'gi://GObject';
 
@@ -47,32 +46,13 @@ export const ReorderingManager = GObject.registerClass({
         return Math.sqrt(Math.pow(x, 2) + Math.pow(y, 2));
     }
 
-    setPaused(paused) {
-        this._paused = paused;
-    }
-
-    _onPositionChanged() {
+    _onPositionChanged(cursor) {
         if (!this.dragStart || !this._tilingManager || !this._dragContext) return;
-
-        if (this._paused) {
-            return;
-        }
 
         const { meta_window } = this._dragContext;
 
         const workspace = meta_window.get_workspace();
-        const monitor = global.display.get_current_monitor();
-
-        const _cursor = global.get_pointer();
-        const cursor = {
-            x: _cursor[0],
-            y: _cursor[1]
-        };
-
-        if (this._isOverEdgeZone(cursor, workspace, monitor)) {
-            this._lastTileState = 'edge-zone';
-            return;
-        }
+        const { monitor } = cursor;
 
         const closest = this._closestLayout(cursor);
         if (!closest) return;
@@ -87,13 +67,6 @@ export const ReorderingManager = GObject.registerClass({
             this._lastTileState = newState;
             this._chosenLayout = closestLayout;
         }
-    }
-
-    _isOverEdgeZone(cursor, workspace, monitor) {
-        if (!this._edgeTilingManager) return false;
-
-        const workArea = workspace.get_work_area_for_monitor(monitor);
-        return this._edgeTilingManager.detectZone(cursor.x, cursor.y, workArea, workspace, monitor) !== TileZone.NONE;
     }
 
     // Keep the layout already previewed until the new one is clearly nearer;
@@ -127,11 +100,10 @@ export const ReorderingManager = GObject.registerClass({
 
     // The edge-zone exit tiles the mosaic itself and must recreate this layout;
     // using it here prevents the next motion from reshuffling everything.
-    layoutForZoneExit() {
+    layoutForZoneExit(cursor) {
         if (!this.dragStart || !this._dragContext) return null;
 
-        const [x, y] = global.get_pointer();
-        const closest = this._closestLayout({ x, y });
+        const closest = this._closestLayout(cursor);
         if (!closest) return null;
 
         this._chosenLayout = closest.layout;
@@ -139,12 +111,11 @@ export const ReorderingManager = GObject.registerClass({
         return closest.layout;
     }
 
-    startDrag(meta_window) {
+    startDrag(meta_window, monitor) {
         if (!this._tilingManager) return;
 
         Logger.log(`startDrag called for window ${meta_window.get_id()}`);
         const workspace = meta_window.get_workspace();
-        const monitor = global.display.get_current_monitor();
         let meta_windows = this._windowingManager.getMonitorWorkspaceWindows(workspace, monitor);
 
         // If the dragged window sits on another monitor (the cursor crossed first),
@@ -207,8 +178,6 @@ export const ReorderingManager = GObject.registerClass({
 
         Logger.log(`Pre-computed ${this._dragLayouts.length} valid drag positions`);
 
-        this._paused = false;
-        this._onPositionChanged();
     }
 
     stopDrag(meta_window, skip_apply, skip_tiling) {

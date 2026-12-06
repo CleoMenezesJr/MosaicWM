@@ -871,10 +871,8 @@ export const ResizeHandler = GObject.registerClass({
         }
     }
 
-    // The drag flag and the edge-tiling stamp both mean the same thing here, just raised by
-    // different callers (mouse drag vs. every removeTile caller including the keyboard path).
     _isEdgeTileRestoreSettling(now) {
-        return this._ext.dragHandler?._restoringFromEdgeTile ||
+        return this._ext.dragHandler?.isRestoringFromEdgeTile(now) ||
             this.edgeTilingManager.isRestoringFromEdgeTile(now);
     }
 
