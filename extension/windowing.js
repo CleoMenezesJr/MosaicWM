@@ -202,7 +202,61 @@ export const WindowingManager = GObject.registerClass({
         return targetWorkspace;
     }
 
+    // Another monitor whose share of the active workspace can take `window`, or -1.
+    _findOverflowMonitor(window, monitor) {
+        const n = global.display.get_n_monitors();
+        if (n < 2 || !this._tilingManager) return -1;
+        const workspace = global.workspace_manager.get_active_workspace();
+        for (let step = 1; step < n; step++) {
+            const candidate = (monitor + step) % n;
+            if (this._tilingManager.canFitWindow(window, workspace, candidate)) return candidate;
+        }
+        return -1;
+    }
+
+    // With several monitors the other screens are the nearest free space, so an overflowing
+    // (non-sacred) window moves to one that can fit it instead of opening a new workspace.
+    _overflowToMonitor(window, monitor, targetMonitor) {
+        return new Promise(resolve => {
+            if (this._overflowStartCallback) {
+                this._overflowStartCallback();
+            }
+            WindowState.set(window, 'movedByOverflow', true);
+
+            const workspace = global.workspace_manager.get_active_workspace();
+            Logger.log(`[PLACEMENT] Overflow window fits on monitor ${targetMonitor} - moving there instead of a new workspace`);
+            const finish = () => {
+                WindowState.remove(window, 'movedByOverflow');
+                if (this._overflowEndCallback) {
+                    this._overflowEndCallback();
+                }
+                resolve(workspace);
+            };
+
+            window.move_to_monitor(targetMonitor);
+            this._timeoutRegistry.addIdle(() => {
+                try {
+                    if (this._tilingManager && isWindowAlive(window)) {
+                        this._tilingManager.tileWorkspaceWindows(workspace, null, monitor);
+                        this._tilingManager.tileWorkspaceWindows(workspace, null, targetMonitor);
+                    }
+                } catch (e) {
+                    Logger.error(`Error retiling after overflow to monitor ${targetMonitor}: ${e}`);
+                } finally {
+                    finish();
+                }
+                return GLib.SOURCE_REMOVE;
+            }, 'windowing_monitorOverflow', GLib.PRIORITY_DEFAULT_IDLE);
+        });
+    }
+
     moveOversizedWindow(window, options = { switchFocus: true }) {
+        if (!this.isMaximizedOrFullscreen(window)) {
+            const monitor = window.get_monitor();
+            const targetMonitor = this._findOverflowMonitor(window, monitor);
+            if (targetMonitor !== -1) return this._overflowToMonitor(window, monitor, targetMonitor);
+        }
+
         return new Promise(resolve => {
             const workspaceManager = global.workspace_manager;
             const monitor = window.get_monitor();
