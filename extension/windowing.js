@@ -245,6 +245,9 @@ export const WindowingManager = GObject.registerClass({
             if (isSacred && !WindowState.get(window, 'maximizedUndoInfo')) {
                 WindowState.set(window, 'maximizedUndoInfo', {
                     originalWorkspace: currentIndex,
+                    // Dynamic workspaces insert and prune around the exile, so the index
+                    // can name another workspace by the time the window unmaximizes.
+                    originalWorkspaceRef: workspaceManager.get_workspace_by_index(currentIndex),
                     currentWorkspace: target_workspace.index(),
                     monitor,
                     preMaxSize: WindowState.get(window, 'preferredSize') || WindowState.get(window, 'openingSize'),

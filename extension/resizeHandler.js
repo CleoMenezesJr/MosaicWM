@@ -11,7 +11,7 @@ import { moveWindowToWorkspace } from './workspaceMove.js';
 import * as constants from './constants.js';
 import { TileZone } from './constants.js';
 import { isResizeGrabOp } from './grabOps.js';
-import { isWorkspaceAlive, isWindowAlive } from './liveness.js';
+import { isWorkspaceAlive, isWindowAlive, originWorkspaceIndex } from './liveness.js';
 import { MosaicModel } from './mosaicModel.js';
 import { MosaicConstraints } from './mosaicConstraint.js';
 
@@ -989,9 +989,10 @@ export const ResizeHandler = GObject.registerClass({
     }
 
     async handleUnmaximizeUndo(window, maxInfo) {
-        const { originalWorkspace: origIndex, monitor, preMaxSize } = maxInfo;
+        const { originalWorkspace: storedIndex, originalWorkspaceRef, monitor, preMaxSize } = maxInfo;
         const currentWorkspace = window.get_workspace();
         const workspaceManager = global.workspace_manager;
+        const origIndex = originWorkspaceIndex(storedIndex, originalWorkspaceRef, workspaceManager);
         const windowId = window.get_id();
 
         if (preMaxSize) {

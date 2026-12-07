@@ -18,3 +18,9 @@ export function isWorkspaceAlive(workspace, workspaceManager = global.workspace_
     }
     return false;
 }
+
+// Prefer the recorded workspace object over its index: dynamic workspaces shift indexes as
+// they are inserted and pruned. Falls back to the stored index when the object is gone.
+export function originWorkspaceIndex(storedIndex, workspaceRef, workspaceManager = global.workspace_manager) {
+    return isWorkspaceAlive(workspaceRef, workspaceManager) ? workspaceRef.index() : storedIndex;
+}
