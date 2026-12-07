@@ -1105,13 +1105,32 @@ export const WindowHandler = GObject.registerClass({
                 // One-shot: mapped flips on and off repeatedly later on (e.g. every time
                 // the Overview opens/closes), and runDeferredEntrance only has anything
                 // to do the first time anyway.
-                if (actor.mapped) {
+                // A window that arrives on all workspaces (sticky, or on a secondary monitor
+                // under workspaces-only-on-primary) leaves onWindowAdded early, so nothing
+                // queues its first placement or arms the opacity failsafe. Without this it
+                // stays at the opacity 0 set above until something else repaints it
+                // (minimize/unminimize, the overview's clones).
+                const revealIfUnclaimed = () => {
+                    if (!isWindowAlive(window)) return;
+                    if (WindowState.get(window, 'pendingFirstPlacement')) return;
+                    if (this._ext.animationsManager.hasActiveOrPendingEntrance(window)) return;
+                    if (actor.opacity === 0) actor.opacity = 255;
+                };
+                const enterOnMapped = () => {
                     this._ext.animationsManager.runDeferredEntrance(window);
+                    revealIfUnclaimed();
+                    this._timeoutRegistry.add(constants.SLIDE_IN_FAILSAFE_MS, () => {
+                        revealIfUnclaimed();
+                        return GLib.SOURCE_REMOVE;
+                    }, 'windowHandler_revealUnclaimedArrival');
+                };
+                if (actor.mapped) {
+                    enterOnMapped();
                 } else {
                     const mappedSignalId = actor.connect('notify::mapped', () => {
                         if (!actor.mapped) return;
                         actor.disconnect(mappedSignalId);
-                        this._ext.animationsManager.runDeferredEntrance(window);
+                        enterOnMapped();
                     });
                 }
             }
