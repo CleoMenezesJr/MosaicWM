@@ -22,6 +22,10 @@ const BLACKLISTED_WM_CLASSES = [
 
 import GObject from 'gi://GObject';
 
+function isOnFixedDisplay(window, primaryOnly) {
+    return primaryOnly && !window.is_on_primary_monitor();
+}
+
 export const WindowingManager = GObject.registerClass({
     GTypeName: 'MosaicWindowingManager',
 }, class WindowingManager extends GObject.Object {
@@ -190,7 +194,9 @@ export const WindowingManager = GObject.registerClass({
         const nextWorkspace = nextIndex < totalWorkspaces ? workspaceManager.get_workspace_by_index(nextIndex) : null;
 
         let targetWorkspace;
-        if (nextWorkspace && nextWorkspace.list_windows().length === 0) {
+        // Mutter lists windows on fixed displays in every workspace.
+        const primaryOnly = Meta.prefs_get_workspaces_only_on_primary();
+        if (nextWorkspace && nextWorkspace.list_windows().every(w => isOnFixedDisplay(w, primaryOnly))) {
             Logger.log(`[WORKSPACE] Reusing existing empty workspace at WS-${nextIndex}`);
             targetWorkspace = nextWorkspace;
         } else {
@@ -408,9 +414,7 @@ export const WindowingManager = GObject.registerClass({
             return false;
         }
 
-        const stickyByMonitorPolicy = Meta.prefs_get_workspaces_only_on_primary() &&
-                                      !meta_window.is_on_primary_monitor();
-        return !stickyByMonitorPolicy;
+        return !isOnFixedDisplay(meta_window, Meta.prefs_get_workspaces_only_on_primary());
     }
 
     isMaximizedOrFullscreen(window) {

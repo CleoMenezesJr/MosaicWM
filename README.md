@@ -45,7 +45,6 @@ The principle behind both: you shouldn't have to think about window management. 
 - **Multi-monitor needs a specific setting.** It requires *Workspaces on all displays* (Settings → Multitasking). *Workspaces on primary display only* is not supported yet ([#30](https://github.com/CleoMenezesJr/MosaicWM/issues/30)).
 - **No preferences UI.** Keyboard shortcuts can only be changed with `gsettings`. Quick Settings covers the mosaic toggles and nothing else. This is deliberate for now, see below.
 - Drag and drop inside the Overview has rough edges.
-- The edge tiling overflow preview is not animated.
 
 ## Where this is going
 
