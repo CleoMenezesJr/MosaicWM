@@ -383,6 +383,7 @@ export const TilingManager = GObject.registerClass({
     }
 
     setDragRemainingSpace(space) {
+        this._lastEdgePreview = null;
         this.dragRemainingSpace = space;
     }
 

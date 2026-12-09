@@ -93,7 +93,7 @@ export const ReorderingManager = GObject.registerClass({
         if (!this._edgeTilingManager) return false;
 
         const workArea = workspace.get_work_area_for_monitor(monitor);
-        return this._edgeTilingManager.detectZone(cursor.x, cursor.y, workArea, workspace) !== TileZone.NONE;
+        return this._edgeTilingManager.detectZone(cursor.x, cursor.y, workArea, workspace, monitor) !== TileZone.NONE;
     }
 
     // Keep the layout already previewed until the new one is clearly nearer;

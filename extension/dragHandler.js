@@ -263,7 +263,7 @@ export const DragHandler = GObject.registerClass({
         // position: if the user leaves the zone and releases before the idle runs,
         // _currentZone is still non-NONE and applyTile would fire wrongly.
         const [curX, curY] = global.get_pointer();
-        if (this.edgeTilingManager.detectZone(curX, curY, workArea, workspace) === TileZone.NONE) {
+        if (this.edgeTilingManager.detectZone(curX, curY, workArea, workspace, monitor) === TileZone.NONE) {
             Logger.log(`Edge tiling: grab released outside zone (pointer at ${curX},${curY}), cancelling`);
             this.clearGhostWindows();
             this._restorePreviewMiniatures();
@@ -276,7 +276,7 @@ export const DragHandler = GObject.registerClass({
         if (occupiedWindow && occupiedWindow.get_id() !== window.get_id()) {
             this._dropBySwapping(window, occupiedWindow, workspace, monitor);
         } else {
-            this._dropByTiling(window, workArea);
+            this._dropByTiling(window, workArea, monitor);
         }
     }
 
@@ -300,8 +300,8 @@ export const DragHandler = GObject.registerClass({
         }
     }
 
-    _dropByTiling(window, workArea) {
-        if (!this.edgeTilingManager.zoneFits(window, this._currentZone, workArea)) {
+    _dropByTiling(window, workArea, monitor) {
+        if (!this.edgeTilingManager.zoneFits(window, this._currentZone, workArea, monitor)) {
             Logger.log(`DnD: zone ${this._currentZone} refused, the window cannot live in it`);
             this._abandonDrop();
             return;
@@ -311,7 +311,7 @@ export const DragHandler = GObject.registerClass({
 
         this._skipNextTiling = window.get_id();
 
-        const success = this.edgeTilingManager.applyTile(window, this._currentZone, workArea);
+        const success = this.edgeTilingManager.applyTile(window, this._currentZone, workArea, false, monitor);
         Logger.log(`Edge tiling: apply result = ${success}`);
 
         if (success) {
@@ -406,7 +406,7 @@ export const DragHandler = GObject.registerClass({
         const workspace = this._draggedWindow.get_workspace();
         const workArea = workspace.get_work_area_for_monitor(monitor);
 
-        const zone = this.edgeTilingManager.detectZone(x, y, workArea, workspace);
+        const zone = this.edgeTilingManager.detectZone(x, y, workArea, workspace, monitor);
         const isInZone = zone !== TileZone.NONE;
 
         // _currentZone refreshes one idle after zone detection; absent the guard, the synchronous
@@ -453,7 +453,7 @@ export const DragHandler = GObject.registerClass({
         }
         this._lastReorderMonitor = monitor;
         this.edgeTilingManager.setEdgeTilingActive(true, this._draggedWindow);
-        this._refreshZonePreview(zone, workArea);
+        this._refreshZonePreview(zone, workArea, monitor);
 
         const remainingSpace = this.edgeTilingManager.calculateRemainingSpaceForZone(zone, workArea);
         this.tilingManager.setDragRemainingSpace(remainingSpace);
@@ -487,10 +487,10 @@ export const DragHandler = GObject.registerClass({
 
     // The square merely marks the chosen half; whether the window truly fits there is another
     // matter, and a shake is the no signaled before the drop.
-    _refreshZonePreview(zone, workArea) {
-        this.drawingManager.showTilePreview(zone, workArea, this._draggedWindow);
+    _refreshZonePreview(zone, workArea, monitor) {
+        this.drawingManager.showTilePreview(zone, workArea, this._draggedWindow, monitor);
 
-        if (this.edgeTilingManager.zoneFits(this._draggedWindow, zone, workArea)) return;
+        if (this.edgeTilingManager.zoneFits(this._draggedWindow, zone, workArea, monitor)) return;
 
         Logger.log(`Edge tiling: zone ${zone} cannot hold the dragged window`);
         this.animationsManager?.shakeRefusal(this.drawingManager.getTilePreviewActor());

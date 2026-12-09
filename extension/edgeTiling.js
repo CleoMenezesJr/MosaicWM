@@ -100,19 +100,17 @@ export const EdgeTilingManager = GObject.registerClass({
         );
     }
 
-    // WeakMap implementation ignores cachedEdgeTiledIds
-    _hasEdgeTiledWindowsOnSide(workspace, side, _cachedEdgeTiledIds = null) {
+    _hasEdgeTiledWindowsOnSide(workspace, side, monitor) {
         if (!workspace) return false;
 
         // WeakMap cannot be iterated in GJS; query workspace windows instead
         return workspace.list_windows().some(win => {
             const state = WindowState.get(win, 'edgeTilingState');
-            return state && ZONE_SIDE[state.zone] === side;
+            return win.get_monitor() === monitor && state && ZONE_SIDE[state.zone] === side;
         });
     }
 
-    // _cachedEdgeTiledIds: optional array of window IDs to avoid list_windows() call
-    detectZone(cursorX, cursorY, workArea, workspace, cachedEdgeTiledIds = null) {
+    detectZone(cursorX, cursorY, workArea, workspace, monitor) {
         const threshold = constants.EDGE_TILING_THRESHOLD;
 
         if (cursorY < workArea.y + threshold) {
@@ -120,19 +118,19 @@ export const EdgeTilingManager = GObject.registerClass({
         }
 
         if (cursorX < workArea.x + threshold) {
-            return this._sideZone('left', cursorY, workArea, workspace, cachedEdgeTiledIds);
+            return this._sideZone('left', cursorY, workArea, workspace, monitor);
         }
         if (cursorX > workArea.x + workArea.width - threshold) {
-            return this._sideZone('right', cursorY, workArea, workspace, cachedEdgeTiledIds);
+            return this._sideZone('right', cursorY, workArea, workspace, monitor);
         }
         return TileZone.NONE;
     }
 
     // A side offers quarters only once something tiles there; an empty side's
     // whole edge reads as the full half, no matter the cursor's vertical spot.
-    _sideZone(side, cursorY, workArea, workspace, cachedEdgeTiledIds) {
+    _sideZone(side, cursorY, workArea, workspace, monitor) {
         const zones = SIDE_ZONES[side];
-        if (!this._hasEdgeTiledWindowsOnSide(workspace, side, cachedEdgeTiledIds)) return zones.full;
+        if (!this._hasEdgeTiledWindowsOnSide(workspace, side, monitor)) return zones.full;
 
         const thirdY = workArea.height / 3;
         const relY = cursorY - workArea.y;
@@ -179,27 +177,27 @@ export const EdgeTilingManager = GObject.registerClass({
         return existing ? existing.get_frame_rect().height : null;
     }
 
-    getZoneRect(zone, workArea, windowToTile = null) {
+    getZoneRect(zone, workArea, windowToTile = null, monitor = windowToTile?.get_monitor()) {
         if (!workArea) return null;
 
         if (zone === TileZone.FULLSCREEN) {
             return { x: workArea.x, y: workArea.y, width: workArea.width, height: workArea.height };
         }
         if (ZONE_HALF[zone]) {
-            return this._quarterRect(zone, workArea, windowToTile);
+            return this._quarterRect(zone, workArea, windowToTile, monitor);
         }
         if (zone === TileZone.LEFT_FULL || zone === TileZone.RIGHT_FULL) {
-            return this._fullSideRect(zone, workArea, windowToTile);
+            return this._fullSideRect(zone, workArea, windowToTile, monitor);
         }
         return null;
     }
 
     // Width already occupied by the partner across the split, so we claim only the remainder.
-    _oppositeFullWidth(zone, windowToTile) {
+    _oppositeFullWidth(zone, windowToTile, monitor) {
         if (!windowToTile) return null;
 
         const oppositeZone = zone === TileZone.LEFT_FULL ? TileZone.RIGHT_FULL : TileZone.LEFT_FULL;
-        const candidates = this._tileableWindows(windowToTile.get_workspace(), windowToTile.get_monitor(), windowToTile);
+        const candidates = this._tileableWindows(windowToTile.get_workspace(), monitor, windowToTile);
 
         const existingWindow = candidates.find(w => {
             const state = this.getWindowState(w);
@@ -215,9 +213,9 @@ export const EdgeTilingManager = GObject.registerClass({
         return width;
     }
 
-    _fullSideRect(zone, workArea, windowToTile) {
+    _fullSideRect(zone, workArea, windowToTile, monitor) {
         const halfWidth = Math.floor(workArea.width / 2);
-        const existingWidth = this._oppositeFullWidth(zone, windowToTile);
+        const existingWidth = this._oppositeFullWidth(zone, windowToTile, monitor);
         const width = existingWidth ? (workArea.width - existingWidth) : halfWidth;
 
         if (zone === TileZone.LEFT_FULL) {
@@ -231,9 +229,8 @@ export const EdgeTilingManager = GObject.registerClass({
         };
     }
 
-    _quarterRect(zone, workArea, windowToTile) {
+    _quarterRect(zone, workArea, windowToTile, monitor) {
         const workspace = windowToTile?.get_workspace();
-        const monitor = windowToTile?.get_monitor();
         const halfWidth = Math.floor(workArea.width / 2);
 
         const side = ZONE_SIDE[zone];
@@ -413,8 +410,8 @@ export const EdgeTilingManager = GObject.registerClass({
     // Both halves of the question: whether the squeezed tile left any room, and whether the window
     // arriving can live in what's left. Asking only the first lets a window snap into a space it
     // will refuse the moment it lands.
-    zoneFits(window, zone, workArea) {
-        const rect = this.getZoneRect(zone, workArea, window);
+    zoneFits(window, zone, workArea, monitor) {
+        const rect = this.getZoneRect(zone, workArea, window, monitor);
         if (!rect || rect.height <= 0 || rect.width <= 0) return false;
         return this._canResize(window, rect.width, rect.height);
     }
@@ -726,12 +723,13 @@ export const EdgeTilingManager = GObject.registerClass({
         WindowState.remove(window, 'autoTileMaster');
     }
 
-    applyTile(window, zone, workArea, skipOverflowCheck = false) {
+    applyTile(window, zone, workArea, skipOverflowCheck = false, monitor = window.get_monitor()) {
         const winId = window.get_id();
 
         if (zone === TileZone.FULLSCREEN) {
             this.saveWindowState(window);
             this._breakAutoTilePairing(window);
+            if (window.get_monitor() !== monitor) window.move_to_monitor(monitor);
             window.maximize();
             const state = WindowState.get(window, 'edgeTilingState');
             if (state) state.zone = zone;
@@ -740,7 +738,7 @@ export const EdgeTilingManager = GObject.registerClass({
             return true;
         }
 
-        const rect = this.getZoneRect(zone, workArea, window);
+        const rect = this.getZoneRect(zone, workArea, window, monitor);
         if (!rect) {
             Logger.log(`Invalid zone ${zone}`);
             return false;
@@ -754,7 +752,7 @@ export const EdgeTilingManager = GObject.registerClass({
         this._breakAutoTilePairing(window);
 
         const workspace = window.get_workspace();
-        const monitor = window.get_monitor();
+        if (window.get_monitor() !== monitor) window.move_to_monitor(monitor);
         const fullToQuarterConversion = this._planFullToQuarterConversion(window, zone, workspace, monitor);
 
         let savedFullTileWidth = null;
