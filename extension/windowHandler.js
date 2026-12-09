@@ -17,7 +17,7 @@ import { IS_MINIATURE } from './windowState.js';
 import { moveWindowToWorkspace, consumeExpectedMove } from './workspaceMove.js';
 import { ComputedLayouts, MosaicModel } from './mosaicModel.js';
 import { MosaicConstraints } from './mosaicConstraint.js';
-import { isWindowAlive } from './liveness.js';
+import { isWindowAlive, isWorkspaceAlive } from './liveness.js';
 import { afterWorkspaceSwitch, afterAnimations, afterWindowClose, monotonicNow } from './timing.js';
 
 export const WindowHandler = GObject.registerClass({
@@ -528,7 +528,7 @@ export const WindowHandler = GObject.registerClass({
     // as a side effect. Falling back to whatever ended up active resyncs the workspace the
     // reindex actually landed on, instead of silently dropping the retile pass.
     _resolveRetileWorkspace(workspace) {
-        if (workspace && workspace.index() >= 0) return workspace;
+        if (isWorkspaceAlive(workspace)) return workspace;
         return global.workspace_manager.get_active_workspace();
     }
 
@@ -743,10 +743,10 @@ export const WindowHandler = GObject.registerClass({
     // Recover from a workspace removed mid-flight (async smart resize can leave index -1),
     // falling back to the window's current one; {skip:true} when there's nowhere valid.
     _resolveQueueItemWorkspace(window, workspace) {
-        if (workspace.index() >= 0) return { skip: false, workspace };
+        if (isWorkspaceAlive(workspace)) return { skip: false, workspace };
 
         const currentWorkspace = window.get_workspace();
-        if (currentWorkspace && currentWorkspace.index() >= 0) {
+        if (isWorkspaceAlive(currentWorkspace)) {
             Logger.log(`Evaluation queue: stale workspace (index -1), using window's current WS-${currentWorkspace.index()}`);
             return { skip: false, workspace: currentWorkspace };
         }
@@ -1493,7 +1493,7 @@ export const WindowHandler = GObject.registerClass({
                 ? WindowState.get(window, 'leftMonitor')
                 : removedMonitor;
 
-            if (!WORKSPACE || WORKSPACE.index() < 0) {
+            if (!isWorkspaceAlive(WORKSPACE)) {
                 return GLib.SOURCE_REMOVE;
             }
 
@@ -1511,7 +1511,7 @@ export const WindowHandler = GObject.registerClass({
                 const allRelatedWindows = this._ext.windowingManager.getMonitorWorkspaceWindows(WORKSPACE, MONITOR)
                     .filter(w => w.get_id() !== removedId);
                 if (allRelatedWindows.length === 0) {
-                    if (WORKSPACE.index() < 0) {
+                    if (!isWorkspaceAlive(WORKSPACE)) {
                         Logger.log('_windowRemoved: Workspace already destroyed, skipping navigation');
                         return GLib.SOURCE_REMOVE;
                     }

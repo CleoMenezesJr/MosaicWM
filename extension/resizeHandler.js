@@ -67,7 +67,7 @@ export const ResizeHandler = GObject.registerClass({
         this._constraintRebalanceQueued = true;
         this._timeoutRegistry.addIdle(() => {
             this._constraintRebalanceQueued = false;
-            if (workspace && workspace.index() >= 0) {
+            if (isWorkspaceAlive(workspace)) {
                 this.tilingManager.measureEvent('clamp', () =>
                     this.tilingManager.retileWithAllocation(workspace, monitor, null, { keepOversized: true }));
             }

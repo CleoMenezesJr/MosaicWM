@@ -24,7 +24,7 @@ import {
     PRE_MINIATURE_SIZE,
 } from './windowState.js';
 import { getMiniatureSize, applyMiniatureActorState, animateMiniatureToTarget } from './miniature.js';
-import { isWindowAlive } from './liveness.js';
+import { isWindowAlive, isWorkspaceAlive } from './liveness.js';
 import { frameMinSize, frameMaxSize } from './sizeHints.js';
 import { windowSizeBounds } from './sizeBounds.js';
 import { hasReliableSize, isFixedParticipant, isCappedParticipant, sizeAtLongestSide } from './sizeIntent.js';
@@ -2558,7 +2558,7 @@ export const TilingManager = GObject.registerClass({
     }
 
     cascadeWorkspaceWindows(workspace) {
-        if (!workspace || workspace.index() < 0) return;
+        if (!isWorkspaceAlive(workspace)) return;
 
         const nMonitors = global.display.get_n_monitors();
         for (let monitor = 0; monitor < nMonitors; monitor++) {
@@ -3196,8 +3196,8 @@ export const TilingManager = GObject.registerClass({
 
     // Guards that make a tile pass a no-op before any lock or work is taken.
     _tileRequestBlocked(workspace, _monitor) {
-        if (!workspace || workspace.index() < 0) {
-            Logger.log(`tileWorkspaceWindows: Invalid workspace (index=${workspace?.index?.() ?? 'null'}) - skipping`);
+        if (!isWorkspaceAlive(workspace)) {
+            Logger.log(`tileWorkspaceWindows: workspace ${workspace ? 'removed' : 'null'}; skipping`);
             return true;
         }
 
