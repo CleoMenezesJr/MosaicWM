@@ -3,13 +3,15 @@
 // Manages drag & drop operations and ghost window effects.
 
 import GLib from 'gi://GLib';
-import Meta from 'gi://Meta';
 import Clutter from 'gi://Clutter';
+import Meta from 'gi://Meta';
+import Mtk from 'gi://Mtk';
 import * as Logger from './logger.js';
 import { TileZone } from './constants.js';
 import { isResizeGrabOp, isMoveGrabOp } from './grabOps.js';
 import * as constants from './constants.js';
-import { afterAnimations } from './timing.js';
+import { afterAnimations, monotonicNow } from './timing.js';
+import { isWindowAlive, isWorkspaceAlive } from './liveness.js';
 import * as WindowState from './windowState.js';
 
 import GObject from 'gi://GObject';
@@ -28,9 +30,12 @@ export const DragHandler = GObject.registerClass({
         this._dragMonitorId = null;
         this._currentZone = TileZone.NONE;
         this._dragPositionChangedId = 0;
-        this._isPositionProcessing = false;
+        this._positionIdle = 0;
+        this._grabSprite = null;
+        this._untileTimeout = 0;
+        this._pendingRelease = null;
         this._currentGrabOp = null;
-        this._restoringFromEdgeTile = false;
+        this._restoreSettlesAt = 0;
         this._suppressRestoreRetile = false;
         this._skipNextTiling = null;
         this._lastReorderMonitor = null;
@@ -44,6 +49,10 @@ export const DragHandler = GObject.registerClass({
     get animationsManager() { return this._ext.animationsManager; }
     get swappingManager() { return this._ext.swappingManager; }
     get _timeoutRegistry() { return this._ext._timeoutRegistry; }
+
+    isRestoringFromEdgeTile(now) {
+        return now < this._restoreSettlesAt;
+    }
 
     clearGhostWindows() {
         for (const win of this._edgeTileGhostWindows) {
@@ -81,7 +90,20 @@ export const DragHandler = GObject.registerClass({
         this._previewMiniaturizedWindows = [];
     }
 
-    _grabOpBeginHandler = (_display, window, grabpo) => {
+    _grabPosition() {
+        if (!this._grabSprite) {
+            const [x, y] = global.get_pointer();
+            return { x, y, monitor: global.display.get_current_monitor() };
+        }
+
+        const { x, y } = this._grabSprite.get_coords();
+        const rect = new Mtk.Rectangle({ x: Math.floor(x), y: Math.floor(y), width: 1, height: 1 });
+        return { x, y, monitor: global.display.get_monitor_index_for_rect(rect) };
+    }
+
+    _grabOpBeginHandler = (_display, window, grabpo, sprite) => {
+        if (this._pendingRelease) this._finishPendingRelease();
+        this._grabSprite = sprite;
         // Keyboard-driven grabs (Alt+F8 resize, Alt+Tab+move) skip the click overlay
         // entirely, so a miniature could otherwise be manipulated without ever restoring.
         if (WindowState.get(window, WindowState.IS_MINIATURE)) {
@@ -132,13 +154,19 @@ export const DragHandler = GObject.registerClass({
         const windowState = this.edgeTilingManager.getWindowState(window);
 
         if (windowState && windowState.zone !== TileZone.NONE) {
-            this._currentZone = windowState.zone;
-            Logger.log(`Edge tiling: window was in zone ${windowState.zone}, initializing _currentZone`);
-
+            this._currentZone = TileZone.NONE;
             this._skipNextTiling = window.get_id();
-            this._restoringFromEdgeTile = true;
-
-            this.edgeTilingManager.removeTile(window, () => this._onEdgeTileRemovedForDrag(window, grabpo), true);
+            this._lastReorderMonitor = window.get_monitor();
+            this._restoreSettlesAt = monotonicNow() + constants.RETILE_DELAY_MS + constants.EDGE_TILE_RESTORE_DELAY_MS;
+            this.edgeTilingManager.removeTile(window, null, this._grabPosition());
+            this._untileTimeout = this._timeoutRegistry.add(constants.RETILE_DELAY_MS, () => {
+                this._untileTimeout = 0;
+                if (this._pendingRelease)
+                    this._finishPendingRelease();
+                else
+                    this._onEdgeTileRemovedForDrag(window, grabpo);
+                return GLib.SOURCE_REMOVE;
+            }, 'dragHandler_untile');
             return true;
         }
 
@@ -149,34 +177,7 @@ export const DragHandler = GObject.registerClass({
     }
 
     _onEdgeTileRemovedForDrag(window, grabpo) {
-        // Hold the flag until the overflow-detection debounce period passes
-        this._timeoutRegistry.add(constants.EDGE_TILE_RESTORE_DELAY_MS, () => {
-            this._restoringFromEdgeTile = false;
-            return GLib.SOURCE_REMOVE;
-        }, 'dragHandler_edgeTileRestoreDelay');
-
-        Logger.log('Edge tiling: restoration complete, checking if drag still active');
         this._skipNextTiling = null;
-        this._currentZone = TileZone.NONE; // Clear it so release does not tile the window again
-
-        const [_x, _y, mods] = global.get_pointer();
-        const isButtonPressed = (mods & Clutter.ModifierType.BUTTON1_MASK) !== 0;
-
-        if (!isButtonPressed) {
-            Logger.log('Edge tiling: button released during restoration, skipping startDrag');
-            this._draggedWindow = null;
-            // The retile below cannot move the window while anything still claims the cursor holds
-            // it.
-            this.tilingManager.setGrabbedWindow(null);
-
-            const workspace = window.get_workspace();
-            const monitor = window.get_monitor();
-            if (workspace && monitor !== null) {
-                Logger.log('Edge tiling: triggering retile after quick release');
-                this.tilingManager.tileWorkspaceWindows(workspace, window, monitor, false);
-            }
-            return;
-        }
 
         if (
             (isMoveGrabOp(grabpo) || grabpo === Meta.GrabOp.KEYBOARD_MOVING) &&
@@ -188,9 +189,7 @@ export const DragHandler = GObject.registerClass({
             this.tilingManager.tileWorkspaceWindows(
                 window.get_workspace(), window, window.get_monitor(), false);
 
-            Logger.log(`_grabOpBeginHandler: calling startDrag for window ${window.get_id()}`);
-            this.reorderingManager.startDrag(window);
-            this._lastReorderMonitor = global.display.get_current_monitor();
+            this._startReorder(window);
 
             // The grab is still live, so this drag needs the position listener a normal one
             // receives; without it, there is neither a live mosaic nor a zone to snap back to.
@@ -215,34 +214,76 @@ export const DragHandler = GObject.registerClass({
         if ( !this.windowingManager.isExcluded(window) &&
             (isMoveGrabOp(grabpo) || grabpo === Meta.GrabOp.KEYBOARD_MOVING) &&
             !(this.windowingManager.isMaximizedOrFullscreen(window))) {
-            Logger.log(`_grabOpBeginHandler: calling startDrag for window ${window.get_id()}`);
-            this.reorderingManager.startDrag(window);
-            this._lastReorderMonitor = global.display.get_current_monitor();
+            this._startReorder(window);
         }
+    }
+
+    _startReorder(window) {
+        const target = this._readCurrentDragTarget();
+        if (!target) return;
+        this._startReorderOnMonitor(window, target.monitor);
+        this._updateDragPreview(target);
+    }
+
+    _startReorderOnMonitor(window, monitor) {
+        this._lastReorderMonitor = monitor;
+        this.reorderingManager.startDrag(window, monitor);
     }
 
     _grabOpEndHandler = (_display, window, grabpo) => {
         this._currentGrabOp = null;
-        // Unconditional: a stray id would lock that window out of all later layouts.
-        this.tilingManager.setGrabbedWindow(null);
+        const target = window === this._draggedWindow && isMoveGrabOp(grabpo)
+            ? this._readCurrentDragTarget() : null;
+        this._grabSprite = null;
+        if (this._untileTimeout && target) {
+            this._pendingRelease = { window, grabpo, target };
+            return;
+        }
+        this._finishGrab(window, grabpo, target);
+    };
 
-        if ((isMoveGrabOp(grabpo) || grabpo === Meta.GrabOp.KEYBOARD_MOVING) && window === this._draggedWindow) {
+    _clearUntileDelay() {
+        this._timeoutRegistry.remove(this._untileTimeout);
+        this._untileTimeout = 0;
+        this._skipNextTiling = null;
+    }
+
+    _finishPendingRelease() {
+        const { window, grabpo, target } = this._pendingRelease;
+        this._pendingRelease = null;
+        this._clearUntileDelay();
+        const workspaceAlive = isWorkspaceAlive(target.workspace);
+        const monitorCount = global.display.get_n_monitors();
+        if (!workspaceAlive || !isWindowAlive(window) || window.get_workspace() !== target.workspace ||
+            target.monitor >= monitorCount) {
+            const sourceMonitor = this._lastReorderMonitor;
+            this._finishMoveDragCleanup();
+            this.tilingManager.setGrabbedWindow(null);
+            if (workspaceAlive && sourceMonitor >= 0 && sourceMonitor < monitorCount)
+                this.tilingManager.retileWithAllocation(target.workspace, sourceMonitor);
+            return;
+        }
+        this._startReorderOnMonitor(window, target.monitor);
+        this._finishGrab(window, grabpo, target);
+    }
+
+    _finishGrab(window, grabpo, target) {
+        if (window === this._draggedWindow) {
+            if (this._untileTimeout) this._clearUntileDelay();
             this._disconnectDragListener(window);
-
-            if (isMoveGrabOp(grabpo) && this._currentZone !== TileZone.NONE) {
-                this._commitEdgeTileDrop(window);
-            }
-
+            if (target) this._dropAtTarget(window, target);
             this._finishMoveDragCleanup();
         }
-
+        this.tilingManager.setGrabbedWindow(null);
         this._endReorderAndRetile(window, grabpo);
 
         this.clearGhostWindows();
         this.drawingManager.hideTilePreview();
-    };
+    }
 
     _disconnectDragListener(window) {
+        this._timeoutRegistry.remove(this._positionIdle);
+        this._positionIdle = 0;
         if (this._dragPositionChangedId && window) {
             try {
                 window.disconnect(this._dragPositionChangedId);
@@ -253,30 +294,14 @@ export const DragHandler = GObject.registerClass({
         }
     }
 
-    _commitEdgeTileDrop(window) {
-        const workspace = window.get_workspace();
-        const monitor = global.display.get_current_monitor();
-        const workArea = workspace.get_work_area_for_monitor(monitor);
-
-        // Check again that the mouse is really in the zone on release.
-        // _currentZone updates through an idle, so it may trail the actual pointer
-        // position: if the user leaves the zone and releases before the idle runs,
-        // _currentZone is still non-NONE and applyTile would fire wrongly.
-        const [curX, curY] = global.get_pointer();
-        if (this.edgeTilingManager.detectZone(curX, curY, workArea, workspace) === TileZone.NONE) {
-            Logger.log(`Edge tiling: grab released outside zone (pointer at ${curX},${curY}), cancelling`);
-            this.clearGhostWindows();
-            this._restorePreviewMiniatures();
-            return;
-        }
-
+    _commitEdgeTileDrop(window, { workspace, monitor, workArea }) {
         Logger.log(`Edge tiling: applying zone ${this._currentZone}`);
         const occupiedWindow = this.edgeTilingManager.getWindowInZone(this._currentZone, workspace, monitor);
 
         if (occupiedWindow && occupiedWindow.get_id() !== window.get_id()) {
             this._dropBySwapping(window, occupiedWindow, workspace, monitor);
         } else {
-            this._dropByTiling(window, workArea);
+            this._dropByTiling(window, workArea, monitor);
         }
     }
 
@@ -300,8 +325,8 @@ export const DragHandler = GObject.registerClass({
         }
     }
 
-    _dropByTiling(window, workArea) {
-        if (!this.edgeTilingManager.zoneFits(window, this._currentZone, workArea)) {
+    _dropByTiling(window, workArea, monitor) {
+        if (!this.edgeTilingManager.zoneFits(window, this._currentZone, workArea, monitor)) {
             Logger.log(`DnD: zone ${this._currentZone} refused, the window cannot live in it`);
             this._abandonDrop();
             return;
@@ -311,7 +336,7 @@ export const DragHandler = GObject.registerClass({
 
         this._skipNextTiling = window.get_id();
 
-        const success = this.edgeTilingManager.applyTile(window, this._currentZone, workArea);
+        const success = this.edgeTilingManager.applyTile(window, this._currentZone, workArea, false, monitor);
         Logger.log(`Edge tiling: apply result = ${success}`);
 
         if (success) {
@@ -398,52 +423,54 @@ export const DragHandler = GObject.registerClass({
         }
     }
 
-    _onDragPositionChanged() {
-        if (!this._draggedWindow) return;
+    _dropAtTarget(window, target) {
+        this._updateDragPreview(target);
+        if (target.zone !== TileZone.NONE)
+            this._commitEdgeTileDrop(window, target);
+        else if (target.isTouch && this.reorderingManager.dragStart && window.get_monitor() !== target.monitor)
+            window.move_to_monitor(target.monitor);
+    }
 
-        const [x, y] = global.get_pointer();
-        const monitor = global.display.get_current_monitor();
+    _readCurrentDragTarget() {
+        const { x, y, monitor } = this._grabPosition();
         const workspace = this._draggedWindow.get_workspace();
+        if (!workspace || monitor < 0) return null;
         const workArea = workspace.get_work_area_for_monitor(monitor);
+        const zone = this.edgeTilingManager.detectZone(x, y, workArea, workspace, monitor);
+        const isTouch = this._grabSprite?.get_role() === Clutter.SpriteRole.TOUCHPOINT;
+        return { x, y, monitor, workspace, workArea, zone, isTouch };
+    }
 
-        const zone = this.edgeTilingManager.detectZone(x, y, workArea, workspace);
-        const isInZone = zone !== TileZone.NONE;
+    _onDragPositionChanged() {
+        if (!this._draggedWindow || this._positionIdle) return;
 
-        // _currentZone refreshes one idle after zone detection; absent the guard, the synchronous
-        // path
-        // would paint a reordering rect atop the tile-preview overlay when entering a zone.
-        if (this.reorderingManager) {
-            this.reorderingManager.setPaused(isInZone);
-            if (!isInZone && this._currentZone === TileZone.NONE) {
-                this.reorderingManager._onPositionChanged();
-            }
-        }
-
-        if (this._isPositionProcessing) return;
-        this._isPositionProcessing = true;
-
-        this._timeoutRegistry.addIdle(() => {
-            // finally, not a trailing assignment: an exception below would leave the flag set
-            // and each later position idle would stop at the guard, ending the drag for good.
+        this._positionIdle = this._timeoutRegistry.addIdle(() => {
             try {
-                if (!this._draggedWindow) return GLib.SOURCE_REMOVE;
-
-                if (zone !== TileZone.NONE && zone !== this._currentZone) {
-                    this._enterEdgeZone(zone, workspace, monitor, workArea);
-                } else if (zone === TileZone.NONE && this._currentZone !== TileZone.NONE) {
-                    this._exitEdgeZone(workspace, monitor);
-                } else if (zone === TileZone.NONE && monitor !== this._lastReorderMonitor) {
-                    this._restartReorderOnMonitor(workspace, monitor);
-                }
-
+                const target = this._readCurrentDragTarget();
+                if (target) this._updateDragPreview(target);
                 return GLib.SOURCE_REMOVE;
             } finally {
-                this._isPositionProcessing = false;
+                this._positionIdle = 0;
             }
         });
     }
 
-    _enterEdgeZone(zone, workspace, monitor, workArea) {
+    _updateDragPreview(target) {
+        const { zone, workspace, monitor } = target;
+        const changedMonitor = monitor !== this._lastReorderMonitor;
+        if (this._currentZone !== TileZone.NONE && (zone === TileZone.NONE || changedMonitor))
+            this._exitEdgeZone(workspace, this._lastReorderMonitor, target);
+
+        if (changedMonitor && (zone === TileZone.NONE || this.reorderingManager.dragStart))
+            this._restartReorderOnMonitor(workspace, monitor);
+
+        if (zone !== TileZone.NONE && zone !== this._currentZone)
+            this._enterEdgeZone(target);
+        else if (zone === TileZone.NONE)
+            this.reorderingManager._onPositionChanged(target);
+    }
+
+    _enterEdgeZone({ zone, workspace, monitor, workArea }) {
         Logger.log(`Edge tiling: detected zone ${zone}`);
         this._currentZone = zone;
 
@@ -453,7 +480,7 @@ export const DragHandler = GObject.registerClass({
         }
         this._lastReorderMonitor = monitor;
         this.edgeTilingManager.setEdgeTilingActive(true, this._draggedWindow);
-        this._refreshZonePreview(zone, workArea);
+        this._refreshZonePreview(zone, workArea, monitor);
 
         const remainingSpace = this.edgeTilingManager.calculateRemainingSpaceForZone(zone, workArea);
         this.tilingManager.setDragRemainingSpace(remainingSpace);
@@ -487,16 +514,16 @@ export const DragHandler = GObject.registerClass({
 
     // The square merely marks the chosen half; whether the window truly fits there is another
     // matter, and a shake is the no signaled before the drop.
-    _refreshZonePreview(zone, workArea) {
-        this.drawingManager.showTilePreview(zone, workArea, this._draggedWindow);
+    _refreshZonePreview(zone, workArea, monitor) {
+        this.drawingManager.showTilePreview(zone, workArea, this._draggedWindow, monitor);
 
-        if (this.edgeTilingManager.zoneFits(this._draggedWindow, zone, workArea)) return;
+        if (this.edgeTilingManager.zoneFits(this._draggedWindow, zone, workArea, monitor)) return;
 
         Logger.log(`Edge tiling: zone ${zone} cannot hold the dragged window`);
         this.animationsManager?.shakeRefusal(this.drawingManager.getTilePreviewActor());
     }
 
-    _exitEdgeZone(workspace, monitor) {
+    _exitEdgeZone(workspace, monitor, target) {
         Logger.log('Edge tiling: exiting zone');
         this._currentZone = TileZone.NONE;
         this.edgeTilingManager.setEdgeTilingActive(false, null);
@@ -511,7 +538,7 @@ export const DragHandler = GObject.registerClass({
         // Switch straight to the layout beneath the cursor, the one the drop pins. Putting the pre-
         // zone layout back here instead means the reordering pass on the next pointer move right
         // away drags every window elsewhere.
-        const layout = this.reorderingManager.layoutForZoneExit();
+        const layout = monitor === target.monitor ? this.reorderingManager.layoutForZoneExit(target) : null;
         this.tilingManager.setDragLayoutHint(layout);
         this.tilingManager.tileWorkspaceWindows(workspace, this._draggedWindow, monitor);
         this.tilingManager.setDragLayoutHint(null);
@@ -527,19 +554,16 @@ export const DragHandler = GObject.registerClass({
         }
 
         this.tilingManager.tileWorkspaceWindows(workspace, this._draggedWindow, monitor);
-        this.reorderingManager.startDrag(this._draggedWindow);
-        this._lastReorderMonitor = monitor;
+        this._startReorderOnMonitor(this._draggedWindow, monitor);
     }
 
     destroy() {
-        if (this._dragPositionChangedId && this._draggedWindow) {
-            try {
-                this._draggedWindow.disconnect(this._dragPositionChangedId);
-            } catch (e) {
-                Logger.log(`DragHandler cleanup failed: ${e.message}`);
-            }
-            this._dragPositionChangedId = 0;
-        }
+        this._disconnectDragListener(this._draggedWindow);
+        this._disconnectMiniatureCreated();
+        this._timeoutRegistry.remove(this._untileTimeout);
+        this._untileTimeout = 0;
+        this._pendingRelease = null;
+        this._grabSprite = null;
 
         for (const win of this._previewMiniaturizedWindows) {
             const actor = win.get_compositor_private();
@@ -554,8 +578,6 @@ export const DragHandler = GObject.registerClass({
         this._skipNextTiling = null;
         this._draggedWindow = null;
         this._currentZone = null;
-        this._restoringFromEdgeTile = false;
-        this._isPositionProcessing = false;
         this._currentGrabOp = null;
     }
 } );

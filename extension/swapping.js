@@ -366,7 +366,7 @@ export const SwappingManager = GObject.registerClass({
         this._edgeTilingManager.removeTile(tiledWindow);
 
         const workArea = workspace.get_work_area_for_monitor(monitor);
-        this._edgeTilingManager.applyTile(mosaicWindow, tiledZone, workArea, true);
+        this._edgeTilingManager.applyTile(mosaicWindow, tiledZone, workArea, true, monitor);
 
         WindowState.set(mosaicWindow, 'lastSwapTime', monotonicNow());
         WindowState.set(tiledWindow, 'lastSwapTime', monotonicNow());

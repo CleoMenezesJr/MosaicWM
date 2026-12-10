@@ -52,7 +52,7 @@ export const DrawingManager = GObject.registerClass({
         }
     }
 
-    showTilePreview(zone, workArea, window = null) {
+    showTilePreview(zone, workArea, window = null, monitor) {
         this.removeBoxes();
 
         if (!this._edgeTilingManager) {
@@ -60,7 +60,7 @@ export const DrawingManager = GObject.registerClass({
             return;
         }
 
-        const rect = this._edgeTilingManager.getZoneRect(zone, workArea, window);
+        const rect = this._edgeTilingManager.getZoneRect(zone, workArea, window, monitor);
         if (!rect) return;
 
         if (!this._tilePreview) {
