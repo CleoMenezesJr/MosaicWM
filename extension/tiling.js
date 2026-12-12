@@ -3941,13 +3941,16 @@ export const TilingManager = GObject.registerClass({
         return [...metaWindows, reference];
     }
 
+    // _tile packs exactly what the allocator called a fit. A fixed participant keeps its own size,
+    // which for a restore in flight is its last region, not the frame the descriptor read.
     _borrowAllocatedSizes(result, participants, descriptors) {
-        const fixedIds = new Set(participants.filter(p => p.fixed).map(p => p.id));
+        const byId = new Map(participants.map(p => [p.id, p]));
         for (const d of descriptors) {
-            const e = result.entries.get(d.id);
-            if (e && !fixedIds.has(d.id)) {
-                d.width = e.size.width;
-                d.height = e.size.height;
+            const p = byId.get(d.id);
+            const size = p?.fixed ? p.current : result.entries.get(d.id)?.size;
+            if (size) {
+                d.width = size.width;
+                d.height = size.height;
             }
         }
     }
