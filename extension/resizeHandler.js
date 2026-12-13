@@ -164,11 +164,9 @@ export const ResizeHandler = GObject.registerClass({
         this.tilingManager.isResizing = true;
         this.animationsManager.setResizingWindow(window.get_id());
 
-        const frame = window.get_frame_rect();
         this._resizeStart = {
             id: window.get_id(),
-            width: frame.width,
-            height: frame.height,
+            touched: false,
             smartTarget: WindowState.get(window, 'targetSmartResizeSize'),
             restoredTarget: WindowState.get(window, 'targetRestoredSize'),
         };
@@ -224,8 +222,7 @@ export const ResizeHandler = GObject.registerClass({
     _endUntouchedResize(window) {
         const start = this._resizeStart;
         this._resizeStart = null;
-        const frame = window.get_frame_rect();
-        if (start?.id !== window.get_id() || frame.width !== start.width || frame.height !== start.height)
+        if (start?.id !== window.get_id() || start.touched)
             return false;
 
         Logger.log(`Resize of ${window.get_id()} ended without a size change; nothing to do`);
@@ -413,8 +410,15 @@ export const ResizeHandler = GObject.registerClass({
         return WindowState.get(window, 'monitorMoveSource') === window.get_monitor();
     }
 
+    // Ahead of every filter in onSizeChanged: ticks retile during the grab, so a grab released at
+    // its starting size still needs the end retile to put everyone back in their slots.
+    _noteGrabSizeChange(window) {
+        if (this._resizeStart?.id === window.get_id()) this._resizeStart.touched = true;
+    }
+
     onSizeChanged = (_, win) => {
         const window = win.meta_window;
+        this._noteGrabSizeChange(window);
         // The latch is only false when no retile of ours is in flight; excluded windows never tile.
         if (this._sizeChanged || this.windowingManager.isExcluded(window)) return;
         if (this._isMidMonitorMove(window)) {
