@@ -369,8 +369,6 @@ export const DragHandler = GObject.registerClass({
 
         this.tilingManager.clearDragRemainingSpace();
 
-        this.edgeTilingManager.setEdgeTilingActive(false, null);
-
         this.clearGhostWindows();
         // Entries still listed here belong to a preview that never reached a tile.
         this._restorePreviewMiniatures();
@@ -479,7 +477,6 @@ export const DragHandler = GObject.registerClass({
             this.tilingManager.tileWorkspaceWindows(workspace, this._draggedWindow, this._lastReorderMonitor, false, true);
         }
         this._lastReorderMonitor = monitor;
-        this.edgeTilingManager.setEdgeTilingActive(true, this._draggedWindow);
         this._refreshZonePreview(zone, workArea, monitor);
 
         const remainingSpace = this.edgeTilingManager.calculateRemainingSpaceForZone(zone, workArea);
@@ -526,7 +523,6 @@ export const DragHandler = GObject.registerClass({
     _exitEdgeZone(workspace, monitor, target) {
         Logger.log('Edge tiling: exiting zone');
         this._currentZone = TileZone.NONE;
-        this.edgeTilingManager.setEdgeTilingActive(false, null);
         this.drawingManager.hideTilePreview();
         this.tilingManager.setDragRemainingSpace(null);
         this.tilingManager.setDragMiniaturizationAllowed(true);

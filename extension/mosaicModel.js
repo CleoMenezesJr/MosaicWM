@@ -63,6 +63,5 @@ export const ComputedLayouts = {
     get(mw) { return MosaicModel.regionFor(mw) ?? undefined; },
     set(mw, layout) { MosaicModel.setRegion(mw, layout, mw?.get_workspace?.(), mw?.get_monitor?.()); },
     delete(mw) { MosaicModel.forget(mw); },
-    deleteById(id) { MosaicModel.forgetById(id); },
     clear() { MosaicModel.clear(); },
 };

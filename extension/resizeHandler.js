@@ -75,10 +75,6 @@ export const ResizeHandler = GObject.registerClass({
         }, 'resizeHandler_constraintRebalance');
     }
 
-    resetConstraintRebalanceCount() {
-        this._constraintRebalanceCount = 0;
-    }
-
     // Once the client had its chance, a frame still above target is a genuine minimum.
     _commitClampedSize(window, pendingSmartSize, rect) {
         Logger.log(`[SMART RESIZE] Window ${window.get_id()} clamped: target=${pendingSmartSize.width}×${pendingSmartSize.height}, actual=${rect.width}×${rect.height}`);

@@ -27,8 +27,6 @@ export const EdgeTilingManager = GObject.registerClass({
 }, class EdgeTilingManager extends GObject.Object {
     _init() {
         super._init();
-        this._isEdgeTilingActive = false;
-        this._activeEdgeTilingWindow = null;
         this._isResizing = false;
         this._animationsManager = null;
         this._tilingManager = null;
@@ -44,20 +42,6 @@ export const EdgeTilingManager = GObject.registerClass({
 
     setTimeoutRegistry(registry) {
         this._timeoutRegistry = registry;
-    }
-
-    isEdgeTilingActive() {
-        return this._isEdgeTilingActive;
-    }
-
-    getActiveEdgeTilingWindow() {
-        return this._activeEdgeTilingWindow;
-    }
-
-    setEdgeTilingActive(active, window = null) {
-        Logger.log(`Edge tiling state: ${this._isEdgeTilingActive} -> ${active}, window: ${window ? window.get_id() : 'null'}`);
-        this._isEdgeTilingActive = active;
-        this._activeEdgeTilingWindow = window;
     }
 
     clearAllStates() {
@@ -77,8 +61,6 @@ export const EdgeTilingManager = GObject.registerClass({
         }
 
         this._isResizing = false;
-        this._isEdgeTilingActive = false;
-        this._activeEdgeTilingWindow = null;
     }
 
     destroy() {
@@ -449,7 +431,7 @@ export const EdgeTilingManager = GObject.registerClass({
         const winId = window.get_id();
         const state = WindowState.get(window, 'edgeTilingState');
 
-        if (state && state.zone && this._isQuarterZone(state.zone)) {
+        if (state && state.zone && isQuarterZone(state.zone)) {
             Logger.log(`Quarter tile ${winId} being removed from zone ${state.zone}`);
 
             const adjacentZone = this._getAdjacentQuarterZone(state.zone);
@@ -575,58 +557,32 @@ export const EdgeTilingManager = GObject.registerClass({
 
         const workArea = workspace.get_work_area_for_monitor(monitor);
 
-        const leftQuarters = edgeTiledWindows.filter(w =>
-            w.zone === TileZone.TOP_LEFT || w.zone === TileZone.BOTTOM_LEFT
-        );
+        const sides = [
+            [TileZone.TOP_LEFT, TileZone.BOTTOM_LEFT, TileZone.LEFT_FULL],
+            [TileZone.TOP_RIGHT, TileZone.BOTTOM_RIGHT, TileZone.RIGHT_FULL],
+        ];
+        for (const [top, bottom, full] of sides) {
+            const quarters = edgeTiledWindows.filter(w => w.zone === top || w.zone === bottom);
+            if (quarters.length !== 1) continue;
 
-        if (leftQuarters.length === 1) {
-            const window = leftQuarters[0].window;
-            Logger.log('Single quarter on left - expanding to LEFT_FULL');
-
-            const state = WindowState.get(window, 'edgeTilingState');
-            if (state) state.zone = TileZone.LEFT_FULL;
-
-            const rect = this.getZoneRect(TileZone.LEFT_FULL, workArea, window);
-            if (rect) {
-                MosaicModel.setRegion(window, rect, workspace, monitor);
-                if (this._animationsManager) {
-                    this._animationsManager.animateWindow(window, rect, { subtle: true });
-                } else {
-                    MosaicConstraints.commitRegion(window, rect);
-                }
-            }
-        }
-
-        const rightQuarters = edgeTiledWindows.filter(w =>
-            w.zone === TileZone.TOP_RIGHT || w.zone === TileZone.BOTTOM_RIGHT
-        );
-
-        if (rightQuarters.length === 1) {
-            const window = rightQuarters[0].window;
-            Logger.log('Single quarter on right - expanding to RIGHT_FULL');
+            const window = quarters[0].window;
+            Logger.log(`Single quarter left on its side, expanding window ${window.get_id()} to zone ${full}`);
 
             const state = WindowState.get(window, 'edgeTilingState');
-            if (state) state.zone = TileZone.RIGHT_FULL;
+            if (state) state.zone = full;
 
-            const rect = this.getZoneRect(TileZone.RIGHT_FULL, workArea, window);
-            if (rect) {
-                MosaicModel.setRegion(window, rect, workspace, monitor);
-                if (this._animationsManager) {
-                    this._animationsManager.animateWindow(window, rect, { subtle: true });
-                } else {
-                    MosaicConstraints.commitRegion(window, rect);
-                }
-            }
+            const rect = this.getZoneRect(full, workArea, window);
+            if (!rect) continue;
+            MosaicModel.setRegion(window, rect, workspace, monitor);
+            if (this._animationsManager)
+                this._animationsManager.animateWindow(window, rect, { subtle: true });
+            else
+                MosaicConstraints.commitRegion(window, rect);
         }
-    }
-
-    _isQuarterZone(zone) {
-        return zone === TileZone.TOP_LEFT || zone === TileZone.BOTTOM_LEFT ||
-               zone === TileZone.TOP_RIGHT || zone === TileZone.BOTTOM_RIGHT;
     }
 
     isQuarterZone(zone) {
-        return this._isQuarterZone(zone);
+        return isQuarterZone(zone);
     }
 
     _getAdjacentQuarterZone(zone) {
@@ -967,7 +923,7 @@ export const EdgeTilingManager = GObject.registerClass({
 
         this._releaseAutoTileLinks(window);
 
-        if (this._isQuarterZone(savedZone)) {
+        if (isQuarterZone(savedZone)) {
             this._expandAdjacentQuarterToFull(window, savedZone);
         }
 
@@ -1031,7 +987,7 @@ export const EdgeTilingManager = GObject.registerClass({
     // only receives the opposite side, and the adjacent stacked window can't reach it either.
     expandQuarterPartner(window) {
         const zone = this.getWindowState(window)?.zone;
-        if (!zone || !this._isQuarterZone(zone)) return;
+        if (!zone || !isQuarterZone(zone)) return;
         this._expandAdjacentQuarterToFull(window, zone);
     }
 
@@ -1127,7 +1083,7 @@ export const EdgeTilingManager = GObject.registerClass({
     // again.
     tryRestoreQuarterPartner(returningWindow) {
         const zone = this.getWindowState(returningWindow)?.zone;
-        if (!zone || !this._isQuarterZone(zone)) return false;
+        if (!zone || !isQuarterZone(zone)) return false;
 
         // Still sacred means the safety timeout forced the return before the unmaximize completed.
         if (returningWindow.is_maximized() || returningWindow.is_fullscreen()) return false;
@@ -1253,7 +1209,7 @@ export const EdgeTilingManager = GObject.registerClass({
 
         if (state.zone === TileZone.LEFT_FULL || state.zone === TileZone.RIGHT_FULL) {
             this._handleHorizontalResize(window, state.zone);
-        } else if (this._isQuarterZone(state.zone)) {
+        } else if (isQuarterZone(state.zone)) {
             this._handleVerticalResize(window, state.zone);
         }
     }
@@ -1303,9 +1259,7 @@ export const EdgeTilingManager = GObject.registerClass({
         if (resizedFrame.height > maxResizedHeight) return;
         if (newAdjacentHeight < minHeight) return;
 
-        this._isResizing = true;
-
-        try {
+        this._withResizeGuard(constants.ISRESIZING_FLAG_RESET_MS, () => {
             const column = { x: resizedFrame.x, y: workArea.y, width: resizedFrame.width, height: workArea.height };
             const [resizedRegion, adjacentRegion] = this._applyVerticalPair(
                 window, adjacentWindow, column, zone,
@@ -1313,12 +1267,7 @@ export const EdgeTilingManager = GObject.registerClass({
 
             WindowState.set(window, 'edgePreviousSize', { width: resizedRegion.width, height: resizedRegion.height, y: resizedRegion.y });
             WindowState.set(adjacentWindow, 'edgePreviousSize', { width: adjacentRegion.width, height: adjacentRegion.height, y: adjacentRegion.y });
-        } finally {
-            this._timeoutRegistry.add(constants.ISRESIZING_FLAG_RESET_MS, () => {
-                this._isResizing = false;
-                return GLib.SOURCE_REMOVE;
-            }, 'edgeTiling_isResizingReset');
-        }
+        });
     }
 
     // The group has to hear about the geometry before Mutter does, otherwise a flush racing
@@ -1388,21 +1337,14 @@ export const EdgeTilingManager = GObject.registerClass({
 
         const newAdjacentWidth = workArea.width - resizedFrame.width;
 
-        this._isResizing = true;
-
-        try {
+        this._withResizeGuard(constants.ISRESIZING_FLAG_RESET_MS, () => {
             const [resizedRegion, adjacentRegion] = this._applyHorizontalPair(
                 resizedWindow, adjacentWindow, workArea, zone,
                 resizedFrame.width, newAdjacentWidth, workspace, monitor);
 
             WindowState.set(resizedWindow, 'edgePreviousSize', { width: resizedRegion.width, height: workArea.height, x: resizedRegion.x });
             WindowState.set(adjacentWindow, 'edgePreviousSize', { width: adjacentRegion.width, height: workArea.height, x: adjacentRegion.x });
-        } finally {
-            this._timeoutRegistry.add(constants.ISRESIZING_FLAG_RESET_MS, () => {
-                this._isResizing = false;
-                return GLib.SOURCE_REMOVE;
-            }, 'edgeTiling_isResizingReset');
-        }
+        });
     }
 
     _handleResizeWithMosaic(_window, workspace, monitor) {
@@ -1418,6 +1360,19 @@ export const EdgeTilingManager = GObject.registerClass({
         const targetZone = (zone === TileZone.LEFT_FULL) ? TileZone.RIGHT_FULL : TileZone.LEFT_FULL;
         const adjacent = edgeTiledWindows.find(w => w.window.get_id() !== windowId && w.zone === targetZone);
         return adjacent ? adjacent.window : null;
+    }
+
+    // Our own pair/region writes fire the resize listener again; it must skip them until they settle.
+    _withResizeGuard(resetMs, apply) {
+        this._isResizing = true;
+        try {
+            apply();
+        } finally {
+            this._timeoutRegistry.add(resetMs, () => {
+                this._isResizing = false;
+                return GLib.SOURCE_REMOVE;
+            }, 'edgeTiling_isResizingReset');
+        }
     }
 
     fixTiledPairSizes(resizedWindow, zone) {
@@ -1436,16 +1391,10 @@ export const EdgeTilingManager = GObject.registerClass({
             const newAdjacentWidth = minWidth;
             const newResizedWidth = workArea.width - newAdjacentWidth;
 
-            this._isResizing = true;
-            try {
+            this._withResizeGuard(100, () => {
                 this._applyHorizontalPair(resizedWindow, adjacentWindow, workArea, zone,
                     newResizedWidth, newAdjacentWidth, workspace, monitor);
-            } finally {
-                this._timeoutRegistry.add(100, () => {
-                    this._isResizing = false;
-                    return GLib.SOURCE_REMOVE;
-                }, 'edgeTiling_isResizingReset');
-            }
+            });
             return;
         }
 
@@ -1456,16 +1405,10 @@ export const EdgeTilingManager = GObject.registerClass({
             const gap = workArea.width - totalWidth;
             const newResizedWidth = resizedFrame.width + gap;
 
-            this._isResizing = true;
-            try {
+            this._withResizeGuard(100, () => {
                 this._applyHorizontalPair(resizedWindow, adjacentWindow, workArea, zone,
                     newResizedWidth, adjacentFrame.width, workspace, monitor);
-            } finally {
-                this._timeoutRegistry.add(100, () => {
-                    this._isResizing = false;
-                    return GLib.SOURCE_REMOVE;
-                }, 'edgeTiling_isResizingReset');
-            }
+            });
         }
     }
 
@@ -1482,19 +1425,13 @@ export const EdgeTilingManager = GObject.registerClass({
             const maxWidth = workArea.width - minFreeSpace;
 
             if (edgeFrame.width > maxWidth) {
-                this._isResizing = true;
-                try {
+                this._withResizeGuard(50, () => {
                     const isLeft = (zone === TileZone.LEFT_FULL);
                     const x = isLeft ? workArea.x : (workArea.x + workArea.width - maxWidth);
                     const region = { x, y: workArea.y, width: maxWidth, height: workArea.height };
                     MosaicModel.setRegion(edgeTiledWindow, region, workspace, monitor);
                     MosaicConstraints.commitRegion(edgeTiledWindow, region);
-                } finally {
-                    this._timeoutRegistry.add(50, () => {
-                        this._isResizing = false;
-                        return GLib.SOURCE_REMOVE;
-                    }, 'edgeTiling_isResizingReset');
-                }
+                });
             }
             return;
         }
@@ -1528,18 +1465,12 @@ export const EdgeTilingManager = GObject.registerClass({
 
         if (edgeFrame.width > maxEdgeWidth) {
             Logger.log(`Edge tile exceeds max (${edgeFrame.width} > ${maxEdgeWidth}) - constraining to mosaic boundary`);
-            this._isResizing = true;
-            try {
+            this._withResizeGuard(50, () => {
                 const x = isLeft ? workArea.x : (workArea.x + workArea.width - maxEdgeWidth);
                 const region = { x, y: workArea.y, width: maxEdgeWidth, height: workArea.height };
                 MosaicModel.setRegion(edgeTiledWindow, region, workspace, monitor);
                 MosaicConstraints.commitRegion(edgeTiledWindow, region);
-            } finally {
-                this._timeoutRegistry.add(50, () => {
-                    this._isResizing = false;
-                    return GLib.SOURCE_REMOVE;
-                }, 'edgeTiling_isResizingReset');
-            }
+            });
         }
 
         if (this._tilingManager) {
@@ -1572,16 +1503,10 @@ export const EdgeTilingManager = GObject.registerClass({
             const newAdjacentHeight = minHeight;
             const newResizedHeight = workArea.height - newAdjacentHeight;
 
-            this._isResizing = true;
-            try {
+            this._withResizeGuard(100, () => {
                 this._applyVerticalPair(resizedWindow, adjacentWindow, column, zone,
                     newResizedHeight, newAdjacentHeight, workspace, monitor);
-            } finally {
-                this._timeoutRegistry.add(100, () => {
-                    this._isResizing = false;
-                    return GLib.SOURCE_REMOVE;
-                }, 'edgeTiling_isResizingReset');
-            }
+            });
             return;
         }
 
@@ -1591,26 +1516,15 @@ export const EdgeTilingManager = GObject.registerClass({
             const gap = workArea.height - totalHeight;
             const newResizedHeight = resizedFrame.height + gap;
 
-            this._isResizing = true;
-            try {
+            this._withResizeGuard(100, () => {
                 this._applyVerticalPair(resizedWindow, adjacentWindow, column, zone,
                     newResizedHeight, adjacentFrame.height, workspace, monitor);
-            } finally {
-                this._timeoutRegistry.add(100, () => {
-                    this._isResizing = false;
-                    return GLib.SOURCE_REMOVE;
-                }, 'edgeTiling_isResizingReset');
-            }
+            });
         }
-    }
-
-    _findWindowById(windowId) {
-        const allWindows = global.display.get_tab_list(Meta.TabList.NORMAL, null);
-        return allWindows.find(w => w.get_id() === windowId) || null;
     }
 });
 
-export function isQuarterZone(zone) {
+function isQuarterZone(zone) {
     return zone === TileZone.TOP_LEFT || zone === TileZone.BOTTOM_LEFT ||
            zone === TileZone.TOP_RIGHT || zone === TileZone.BOTTOM_RIGHT;
 }

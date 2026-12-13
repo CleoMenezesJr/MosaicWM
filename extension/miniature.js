@@ -1125,10 +1125,6 @@ export const MiniatureManager = GObject.registerClass({
         this._mutterSettings = null;
     }
 
-    getMiniatureSize(window) {
-        return getMiniatureSize(window);
-    }
-
     findMiniatureAtPoint(x, y) {
         if (this._miniatureWindows.size === 0) return null;
         for (const window of this._miniatureWindows.values()) {

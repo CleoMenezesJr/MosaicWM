@@ -72,10 +72,6 @@ export const WindowingManager = GObject.registerClass({
         return global.workspace_manager.get_active_workspace();
     }
 
-    getAllWorkspaceWindows(monitor, allow_unrelated) {
-        return this.getMonitorWorkspaceWindows(this.getWorkspace(), monitor, allow_unrelated);
-    }
-
     invalidateWindowsCache() {
         this._cacheVersion = (this._cacheVersion || 0) + 1;
     }

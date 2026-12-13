@@ -320,13 +320,6 @@ export const TilingManager = GObject.registerClass({
         return frameMaxSize(window);
     }
 
-    isWindowAtMinimum(window, tolerance = 10) {
-        const currentSize = this.getEffectiveWindowSize(window);
-        const minSize = this.getWindowMinimumSize(window);
-        return currentSize.width <= minSize.width + tolerance &&
-               currentSize.height <= minSize.height + tolerance;
-    }
-
     createMask(window) {
         const id = window.id !== undefined ? window.id : (window.get_id ? window.get_id() : null);
         if (id !== null) {
@@ -410,21 +403,9 @@ export const TilingManager = GObject.registerClass({
             this.pinComposition(workspace, preview.shape, preview.order, preview.vertical);
     }
 
-    setExcludedWindow(window) {
-        this._excludedWindow = window;
-    }
-
-    clearExcludedWindow() {
-        this._excludedWindow = null;
-    }
-
     invalidateLayoutCache() {
         this._lastLayoutHash = null;
         this._cachedTileResult = null;
-    }
-
-    getCachedLayout() {
-        return this._cachedTileResult?.windows || null;
     }
 
     _extractLayoutPositions(tile_info) {
@@ -2296,11 +2277,6 @@ export const TilingManager = GObject.registerClass({
         if (this.isDragging && this.dragRemainingSpace)
             meta_windows = meta_windows.filter(w => !this.masks.has(w.get_id()));
 
-        if (this._excludedWindow) {
-            const excludedId = this._excludedWindow.get_id();
-            meta_windows = meta_windows.filter(w => w.get_id() !== excludedId);
-        }
-
         return meta_windows;
     }
 
@@ -3511,12 +3487,6 @@ export const TilingManager = GObject.registerClass({
 
     getPreferredSize(window) {
         return WindowState.get(window, 'preferredSize') || null;
-    }
-
-    getWindowAreaRatio(frame, workArea) {
-        const windowArea = frame.width * frame.height;
-        const workspaceArea = workArea.width * workArea.height;
-        return windowArea / workspaceArea;
     }
 
     // get_work_area_for_monitor can overshoot physical bounds in some display setups.
