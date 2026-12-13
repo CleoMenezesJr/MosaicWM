@@ -279,6 +279,8 @@ export const ResizeHandler = GObject.registerClass({
 
     onSizeChange = (_, win, mode) => {
         const window = win.meta_window;
+        if (mode === Meta.SizeChange.MONITOR_MOVE)
+            this._markMonitorMove(window);
         if (mode === Meta.SizeChange.FULLSCREEN || mode === Meta.SizeChange.MAXIMIZE)
             this._ext.animationsManager?.releaseSizeClaim(window);
         if (!this.windowingManager.isExcluded(window)) {
@@ -400,10 +402,29 @@ export const ResizeHandler = GObject.registerClass({
         }
     }
 
+    // Mutter moves the frame and syncs its geometry, size-changed included, before it updates
+    // the window's monitor. Retiling in between counts the window on the monitor it is leaving
+    // and commits it back over the move; left/entered-monitor retile both sides once it lands.
+    _markMonitorMove(window) {
+        WindowState.set(window, 'monitorMoveSource', window.get_monitor());
+        this._timeoutRegistry.addIdle(() => {
+            WindowState.remove(window, 'monitorMoveSource');
+            return GLib.SOURCE_REMOVE;
+        }, 'resizeHandler_monitorMoveSettled');
+    }
+
+    _isMidMonitorMove(window) {
+        return WindowState.get(window, 'monitorMoveSource') === window.get_monitor();
+    }
+
     onSizeChanged = (_, win) => {
         const window = win.meta_window;
         // The latch is only false when no retile of ours is in flight; excluded windows never tile.
         if (this._sizeChanged || this.windowingManager.isExcluded(window)) return;
+        if (this._isMidMonitorMove(window)) {
+            Logger.log(`onSizeChanged: ${window.get_id()} still reports monitor ${window.get_monitor()} mid move; leaving it to the monitor handlers`);
+            return;
+        }
 
         const rect = window.get_frame_rect();
         if (this._ignoreSizeChange(window, rect)) return;
