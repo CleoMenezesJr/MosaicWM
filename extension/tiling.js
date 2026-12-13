@@ -3638,7 +3638,7 @@ export const TilingManager = GObject.registerClass({
             tileArea, workspace, remember);
         const flipped = participants.map(p => ({ ...p, mode: result.entries.get(p.id)?.mode ?? p.mode }));
         if (remember)
-            slots.set(slot, { key, postKey: allocationKey(flipped, tileArea), result, at: monotonicNow() });
+            slots.set(slot, { key, postKey: allocationKey(flipped, tileArea), result, live, at: monotonicNow() });
         return result;
     }
 
@@ -3757,7 +3757,8 @@ export const TilingManager = GObject.registerClass({
     }
 
     _canReuseAllocation(memo, key, live, participants, fits) {
-        if (!memo) return false;
+        // A grab's answer never restores, and the release pass often has the same key.
+        if (!memo || (memo.live && !live)) return false;
         if (memo.key === key || memo.postKey === key) return true;
         return live && memo.result.fits &&
             monotonicNow() - memo.at < constants.ALLOCATOR_RESIZE_THROTTLE_MS &&
