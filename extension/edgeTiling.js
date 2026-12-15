@@ -10,6 +10,7 @@ import { TileZone, ZONE_SIDE, ZONE_HALF, ZONE_VERTICAL_PAIR, SIDE_ZONES } from '
 import * as WindowState from './windowState.js';
 import { IS_MINIATURE, ANIMATING_MINIATURE, MINIATURE_ANIM_KIND } from './windowState.js';
 import { moveWindowToWorkspace } from './workspaceMove.js';
+import { isWorkspaceAlive } from './liveness.js';
 import { getMiniatureSize } from './miniature.js';
 import { MosaicModel } from './mosaicModel.js';
 import { MosaicConstraints } from './mosaicConstraint.js';
@@ -606,12 +607,8 @@ export const EdgeTilingManager = GObject.registerClass({
     // A window sent away as sacred sits on its own workspace while its tiling remains on the
     // origin, where the windows it was tiled with still wait.
     _tilingWorkspace(window) {
-        const originIndex = WindowState.get(window, 'maximizedUndoInfo')?.originalWorkspace;
-        if (originIndex === undefined) return window.get_workspace();
-
-        const wsManager = global.workspace_manager;
-        if (originIndex < 0 || originIndex >= wsManager.get_n_workspaces()) return window.get_workspace();
-        return wsManager.get_workspace_by_index(originIndex) ?? window.get_workspace();
+        const origin = WindowState.get(window, 'maximizedUndoInfo')?.originalWorkspace;
+        return isWorkspaceAlive(origin) ? origin : window.get_workspace();
     }
 
     // monitor is optional; the drag callers already use one monitor's work area.
