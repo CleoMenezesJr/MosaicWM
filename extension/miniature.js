@@ -246,7 +246,7 @@ const MiniatureClickOverlay = GObject.registerClass({
             style_class: 'window-close',
             child: new St.Icon({ gicon, icon_size: 16 }),
             opacity: 0,
-            reactive: true,
+            reactive: false,
         });
 
         this._closeButton.add_constraint(new Clutter.AlignConstraint({
@@ -264,7 +264,7 @@ const MiniatureClickOverlay = GObject.registerClass({
         this._closeButtonVisible = false;
 
         this._closeButton.connect('clicked', () => {
-            if (this._destroyed) return;
+            if (this._destroyed || !this._closeButtonVisible) return;
             Logger.log(`[MINIATURE] Close button clicked for ${window.get_id()}`);
             this._window.delete(global.get_current_time());
         });
@@ -279,7 +279,10 @@ const MiniatureClickOverlay = GObject.registerClass({
         }
 
         const restore = () => {
-            if (this._closeButton) this._closeButton.hide();
+            if (this._closeButton) {
+                this._closeButton.reactive = false;
+                this._closeButton.hide();
+            }
             Logger.log(`[MINIATURE] Click overlay clicked for ${window.get_id()}`);
             this._miniatureManager.restoreMiniature(window, null);
         };
@@ -312,7 +315,10 @@ const MiniatureClickOverlay = GObject.registerClass({
             this._showCloseButton();
             return Clutter.EVENT_PROPAGATE;
         });
-        this.connect('leave-event', () => {
+        this.connect('leave-event', (_actor, event) => {
+            const related = event?.get_related?.();
+            if (related && this.contains(related))
+                return Clutter.EVENT_PROPAGATE;
             this._cancelHoverRest();
             this._hideCloseButton();
             return Clutter.EVENT_PROPAGATE;
@@ -332,8 +338,12 @@ const MiniatureClickOverlay = GObject.registerClass({
     }
 
     _showCloseButton() {
-        if (this._destroyed || !this._closeButton || this._closeButtonVisible) return;
+        if (this._destroyed || !this._closeButton || this._closeButtonVisible ||
+            this._miniatureManager.isHoverFocusEnabled()) {
+            return;
+        }
         this._closeButtonVisible = true;
+        this._closeButton.reactive = true;
 
         const parent = this.get_parent();
         if (parent) parent.set_child_above_sibling(this, null);
@@ -350,6 +360,7 @@ const MiniatureClickOverlay = GObject.registerClass({
     _hideCloseButton() {
         if (this._destroyed || !this._closeButton || !this._closeButtonVisible) return;
         this._closeButtonVisible = false;
+        this._closeButton.reactive = false;
         this._closeButton.remove_all_transitions();
         this._closeButton.ease({
             opacity: 0,
@@ -473,7 +484,10 @@ const MiniatureClickOverlay = GObject.registerClass({
     fadeOutAndDestroy(duration) {
         if (this._destroyed) return;
         this.reactive = false;
-        if (this._closeButton) this._closeButton.hide();
+        if (this._closeButton) {
+            this._closeButton.reactive = false;
+            this._closeButton.hide();
+        }
         this._cancelHoverRest();
         this._cancelIconDelay();
         if (!this._icon || this._icon.opacity === 0 || duration <= 0) {
