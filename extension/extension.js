@@ -340,45 +340,20 @@ export default class WindowMosaicExtension extends Extension {
 
         this._injectionManager = new InjectionManager();
 
-        // Patch MonitorGroup._init to fix miniature clone positions and scale.
+        // Hook the clone builder, not a constructor. The shell's classes use ES constructors,
+        // so a replaced _init runs from super() before any group exists; that throws and
+        // aborts the switch with the old workspace left on screen.
         //
-        // GNOME Shell creates Clutter.Clone at (windowActor.x - monitor.x,
-        // windowActor.y - monitor.y) with scale=1. For miniature windows, the
-        // actor has set_scale + set_translation applied to visually shrink and
-        // reposition the frame content at MINIATURE_TARGET_POS. However,
-        // Clutter.Clone disables the source actor’s model-view transform during
-        // clone paint, so set_scale/set_translation on the source are ignored.
-        // The clone paints the source at full size with scale=1.
-        //
-        // We must apply the miniature scale directly on the clone (set_scale)
-        // and position it at the visual frame location (MINIATURE_TARGET_POS),
-        // accounting for CSD shadow extents that shift the frame within the actor.
-        //
-        // InjectionManager.overrideMethod does NOT work for GObject.registerClass
-        // methods (resolved via vtable, not JS prototype). Direct prototype
-        // replacement of _init DOES work, confirmed by the static-workspace-background
-        // extension pattern.
-        //
-        // TODO: Contribute upstream to gnome-shell/js/ui/workspaceAnimation.js:
-        // _createClone should propagate the source actor’s scale and position the
-        // clone at the visual frame location, not the raw actor position. This
-        // would allow extensions that use actor transforms (tiling WMs, magnifiers,
-        // etc.) to work correctly with the native workspace switch animation.
-        this._origMonitorGroupInit = WorkspaceAnimation.MonitorGroup.prototype._init;
-        const origInit = this._origMonitorGroupInit;
+        // TODO: upstream, _createClone could propagate the source actor's scale and visual
+        // frame position, so actor transforms survive the switch animation natively.
         const extension = this;
-        WorkspaceAnimation.MonitorGroup.prototype._init = function (monitor, workspaceIndices, movingWindow) {
-            origInit.call(this, monitor, workspaceIndices, movingWindow);
-
-            // After original _init, all WorkspaceGroups and their clones are created;
-            // patch the miniature clones the shell just built.
-            for (const wsGroup of this._workspaceGroups) {
-                if (!wsGroup._windowRecords) continue;
-                for (const record of wsGroup._windowRecords) {
-                    extension._fixSwitchMiniatureClone(wsGroup, record, monitor);
-                }
-            }
-        };
+        this._injectionManager.overrideMethod(WorkspaceAnimation.WorkspaceGroup.prototype, '_createWindows', originalMethod => {
+            return function (...args) {
+                originalMethod.apply(this, args);
+                for (const record of this._windowRecords)
+                    extension._fixSwitchMiniatureClone(this, record, this._monitor);
+            };
+        });
 
         // Patch WindowPreview.boundingBox so the Overview enter/leave animation
         // uses the miniature's VISUAL bounds (set_scale + MINIATURE_TARGET_POS)
@@ -1008,11 +983,6 @@ export default class WindowMosaicExtension extends Extension {
         if (this._injectionManager) {
             this._injectionManager.clear();
             this._injectionManager = null;
-        }
-
-        if (this._origMonitorGroupInit) {
-            WorkspaceAnimation.MonitorGroup.prototype._init = this._origMonitorGroupInit;
-            this._origMonitorGroupInit = null;
         }
 
         if (this._origWindowPreviewBoundingBoxDesc) {
