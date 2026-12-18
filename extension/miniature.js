@@ -5,6 +5,7 @@ import GObject from 'gi://GObject';
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 import Clutter from 'gi://Clutter';
+import Graphene from 'gi://Graphene';
 import Meta from 'gi://Meta';
 import Shell from 'gi://Shell';
 import St from 'gi://St';
@@ -183,8 +184,7 @@ const MiniatureEnforceEffect = GObject.registerClass({
     }
 });
 
-const CLOSE_BUTTON_OVERHANG = 12;
-const CLOSE_BUTTON_HIT_SIZE = 28;
+const CLOSE_BUTTON_FADE_MS = 200;
 
 const MiniatureClickOverlay = GObject.registerClass({
     GTypeName: 'MosaicMiniatureClickOverlay',
@@ -201,10 +201,10 @@ const MiniatureClickOverlay = GObject.registerClass({
             reactive: true,
             // The icon child would take on zero opacity, and this actor paints nothing regardless.
             opacity: 255,
-            x: tgt.x - CLOSE_BUTTON_OVERHANG,
-            y: tgt.y - CLOSE_BUTTON_OVERHANG,
-            width: width + CLOSE_BUTTON_OVERHANG * 2,
-            height: height + CLOSE_BUTTON_OVERHANG * 2,
+            x: tgt.x,
+            y: tgt.y,
+            width,
+            height,
         });
 
         this._window = window;
@@ -238,26 +238,28 @@ const MiniatureClickOverlay = GObject.registerClass({
             }));
         }
 
-        const basePath = GLib.path_get_dirname(import.meta.url.replace(/^file:\/\//, ''));
-        const iconFile = Gio.File.new_for_path(`${basePath}/icons/x.svg`);
-        const gicon = new Gio.FileIcon({ file: iconFile });
+        const layout = Meta.prefs_get_button_layout();
+        this._closeButtonSide = layout.left_buttons.includes(Meta.ButtonFunction.CLOSE)
+            ? St.Side.LEFT
+            : St.Side.RIGHT;
 
         this._closeButton = new St.Button({
+            visible: false,
             style_class: 'window-close',
-            child: new St.Icon({ gicon, icon_size: 16 }),
-            opacity: 0,
-            reactive: false,
+            icon_name: 'preview-close-symbolic',
         });
 
         this._closeButton.add_constraint(new Clutter.AlignConstraint({
             source: this,
             align_axis: Clutter.AlignAxis.X_AXIS,
-            factor: 1.0,
+            pivot_point: new Graphene.Point({ x: 0.5, y: -1 }),
+            factor: this._closeButtonSide === St.Side.LEFT ? 0 : 1,
         }));
         this._closeButton.add_constraint(new Clutter.AlignConstraint({
             source: this,
             align_axis: Clutter.AlignAxis.Y_AXIS,
-            factor: 0.0,
+            pivot_point: new Graphene.Point({ x: -1, y: 0.5 }),
+            factor: 0,
         }));
         this.add_child(this._closeButton);
 
@@ -267,6 +269,14 @@ const MiniatureClickOverlay = GObject.registerClass({
             if (this._destroyed || !this._closeButtonVisible) return;
             Logger.log(`[MINIATURE] Close button clicked for ${window.get_id()}`);
             this._window.delete(global.get_current_time());
+        });
+        this._closeButton.connect('leave-event', (_actor, event) => {
+            const related = event?.get_related?.();
+            if (related === this || (related && this.contains(related)))
+                return Clutter.EVENT_PROPAGATE;
+            this._cancelHoverRest();
+            this._hideCloseButton();
+            return Clutter.EVENT_PROPAGATE;
         });
 
         // Reflect window actor visibility so the reactive overlay can't be picked from other
@@ -279,18 +289,11 @@ const MiniatureClickOverlay = GObject.registerClass({
         }
 
         const restore = () => {
-            if (this._closeButton) {
-                this._closeButton.reactive = false;
-                this._closeButton.hide();
-            }
+            this._hideCloseButton(false);
             Logger.log(`[MINIATURE] Click overlay clicked for ${window.get_id()}`);
             this._miniatureManager.restoreMiniature(window, null);
         };
-        this.connect('button-press-event', (_actor, event) => {
-            if (this._isCloseButtonHit(event)) {
-                this._window.delete(global.get_current_time());
-                return Clutter.EVENT_STOP;
-            }
+        this.connect('button-press-event', () => {
             restore();
             return Clutter.EVENT_STOP;
         });
@@ -299,10 +302,6 @@ const MiniatureClickOverlay = GObject.registerClass({
         this.connect('touch-event', (_actor, event) => {
             if (event.type() !== Clutter.EventType.TOUCH_BEGIN)
                 return Clutter.EVENT_PROPAGATE;
-            if (this._isCloseButtonHit(event)) {
-                this._window.delete(global.get_current_time());
-                return Clutter.EVENT_STOP;
-            }
             restore();
             return Clutter.EVENT_STOP;
         });
@@ -325,47 +324,45 @@ const MiniatureClickOverlay = GObject.registerClass({
         });
     }
 
-    _isCloseButtonHit(event) {
-        if (!this._closeButtonVisible) return false;
-        const [x, y] = event.get_coords();
-        const [ok, lx, ly] = this.transform_stage_point(x, y);
-        // The button is aligned to the top-right corner of the overlay.
-        return ok &&
-            lx >= this.width - CLOSE_BUTTON_HIT_SIZE &&
-            lx <= this.width &&
-            ly >= 0 &&
-            ly <= CLOSE_BUTTON_HIT_SIZE;
-    }
-
     _showCloseButton() {
-        if (this._destroyed || !this._closeButton || this._closeButtonVisible ||
-            this._miniatureManager.isHoverFocusEnabled()) {
-            return;
-        }
+        if (this._destroyed || !this._closeButton || this._closeButtonVisible) return;
+        if (this._iconSuppressReasons.size > 0) return;
+        if (!this._window.can_close()) return;
+        if (this._miniatureManager.isHoverFocusEnabled()) return;
+
         this._closeButtonVisible = true;
-        this._closeButton.reactive = true;
 
         const parent = this.get_parent();
         if (parent) parent.set_child_above_sibling(this, null);
         this.set_child_above_sibling(this._closeButton, null);
 
         this._closeButton.remove_all_transitions();
+        this._closeButton.opacity = 0;
+        this._closeButton.show();
         this._closeButton.ease({
             opacity: 255,
-            duration: 150,
+            duration: CLOSE_BUTTON_FADE_MS,
             mode: Clutter.AnimationMode.EASE_OUT_QUAD,
         });
     }
 
-    _hideCloseButton() {
+    _hideCloseButton(animate = true) {
         if (this._destroyed || !this._closeButton || !this._closeButtonVisible) return;
         this._closeButtonVisible = false;
-        this._closeButton.reactive = false;
         this._closeButton.remove_all_transitions();
+        if (!animate) {
+            this._closeButton.opacity = 0;
+            this._closeButton.hide();
+            return;
+        }
         this._closeButton.ease({
             opacity: 0,
-            duration: 150,
+            duration: CLOSE_BUTTON_FADE_MS,
             mode: Clutter.AnimationMode.EASE_OUT_QUAD,
+            onStopped: (isFinished) => {
+                if (isFinished && !this._destroyed && !this._closeButtonVisible)
+                    this._closeButton.hide();
+            },
         });
     }
 
@@ -408,20 +405,13 @@ const MiniatureClickOverlay = GObject.registerClass({
     // a frame behind; the translation closes that gap per paint.
     alignToFrame(x, y, width, height) {
         if (this._destroyed) return;
-        const paddedW = width + CLOSE_BUTTON_OVERHANG * 2;
-        const paddedH = height + CLOSE_BUTTON_OVERHANG * 2;
-        this.set_position(x - CLOSE_BUTTON_OVERHANG, y - CLOSE_BUTTON_OVERHANG);
-        this.set_size(paddedW, paddedH);
+        this.set_position(x, y);
+        this.set_size(width, height);
         const [allocW, allocH] = this.allocation.get_size();
         if (this._icon)
-            this._icon.set_translation((paddedW - allocW) / 2, (paddedH - allocH) / 2, 0);
-        if (this._closeButton)
-            this._closeButton.set_translation(paddedW - allocW, 0, 0);
-    }
-
-    setFrameSize(width, height) {
-        if (this._destroyed) return;
-        this.set_size(width + CLOSE_BUTTON_OVERHANG * 2, height + CLOSE_BUTTON_OVERHANG * 2);
+            this._icon.set_translation((width - allocW) / 2, (height - allocH) / 2, 0);
+        if (this._closeButton && this._closeButtonSide === St.Side.RIGHT)
+            this._closeButton.set_translation(width - allocW, 0, 0);
     }
 
     showIcon(duration) {
@@ -477,17 +467,18 @@ const MiniatureClickOverlay = GObject.registerClass({
         if (suppressed) this._iconSuppressReasons.add(reason);
         else this._iconSuppressReasons.delete(reason);
 
-        if (this._iconSuppressReasons.size > 0) this.hideIcon();
-        else this.showIcon(0);
+        if (this._iconSuppressReasons.size > 0) {
+            this.hideIcon();
+            this._hideCloseButton(false);
+        } else {
+            this.showIcon(0);
+        }
     }
 
     fadeOutAndDestroy(duration) {
         if (this._destroyed) return;
         this.reactive = false;
-        if (this._closeButton) {
-            this._closeButton.reactive = false;
-            this._closeButton.hide();
-        }
+        this._hideCloseButton(false);
         this._cancelHoverRest();
         this._cancelIconDelay();
         if (!this._icon || this._icon.opacity === 0 || duration <= 0) {
@@ -799,7 +790,7 @@ export const MiniatureManager = GObject.registerClass({
         WindowState.set(window, MINIATURE_TARGET_POS, { x: targetX, y: targetY });
 
         const size = getMiniatureSize(window);
-        WindowState.get(window, MINIATURE_OVERLAY)?.setFrameSize(size.width, size.height);
+        WindowState.get(window, MINIATURE_OVERLAY)?.set_size(size.width, size.height);
 
         Logger.log(`[MINIATURE] reshrinkMiniature ${window.get_id()}: scale=${scale.toFixed(4)} size=${size.width}x${size.height}`);
         return true;
@@ -821,7 +812,7 @@ export const MiniatureManager = GObject.registerClass({
         // Frozen paths (overview, screenshot pause) bypass paint tracking; keep their box up to
         // date.
         const freshSize = getMiniatureSize(window);
-        WindowState.get(window, MINIATURE_OVERLAY)?.setFrameSize(freshSize.width, freshSize.height);
+        WindowState.get(window, MINIATURE_OVERLAY)?.set_size(freshSize.width, freshSize.height);
 
         // A running ease reaches MINIATURE_SCALE at the end, so it picks this up on its own.
         const tgt = WindowState.get(window, MINIATURE_TARGET_POS);
