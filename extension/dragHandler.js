@@ -351,6 +351,7 @@ export const DragHandler = GObject.registerClass({
     _endReorderAndRetile(window, grabpo) {
         if (this.windowingManager.isExcluded(window)) {
             this.reorderingManager.stopDrag(window, true);
+            if (isResizeGrabOp(grabpo)) this._ext.resizeHandler.abandonResize(window);
             return;
         }
 
