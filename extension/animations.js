@@ -12,6 +12,7 @@ import { getAnimationsEnabled, getSlowDownFactor } from './timing.js';
 import { MosaicConstraints } from './mosaicConstraint.js';
 import { followResize, pinFrameCorner, visibleFrameOrigin } from './resizeFollower.js';
 import { HOUSE_EASE, REFLOW_EASE } from './easing.js';
+import * as SizeChangeEffect from './sizeChangeEffect.js';
 
 import GObject from 'gi://GObject';
 
@@ -216,6 +217,9 @@ export const AnimationsManager = GObject.registerClass({
         const currentRotation = windowActor.rotation_angle_z;
         const visibleOrigin = visibleFrameOrigin(window, windowActor);
 
+        const effectiveDuration = Math.ceil(duration * getSlowDownFactor());
+        SizeChangeEffect.adoptSnapshot(windowActor, targetRect, effectiveDuration);
+
         // Triggering remove_all_transitions initiates the prior onStopped(isFinished=false); the
         // check inside the ease callback exits immediately, avoiding duplicate shutdown.
         this._stopTranslationTimeline(window.get_id());
@@ -227,7 +231,6 @@ export const AnimationsManager = GObject.registerClass({
         // the same target is then not already-delivered, since that pass only applied position.
         this._animatingTargets.set(window.get_id(), { ...targetRect, skipScale: false });
 
-        const effectiveDuration = Math.ceil(duration * getSlowDownFactor());
         const animationMode = this._pickAnimationMode({ mode, subtle, firstPlacement });
 
         this._primeAndEase(window, windowActor, targetRect, {
