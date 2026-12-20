@@ -226,13 +226,26 @@ export const ResizeHandler = GObject.registerClass({
             return false;
 
         Logger.log(`Resize of ${window.get_id()} ended without a size change; nothing to do`);
-        if (start.smartTarget) WindowState.set(window, 'targetSmartResizeSize', start.smartTarget);
-        if (start.restoredTarget) WindowState.set(window, 'targetRestoredSize', start.restoredTarget);
+        this._undoResizeBegin(window, start);
+        return true;
+    }
+
+    // The release of a window outside the mosaic has nothing to retile, but what onResizeBegin
+    // armed would otherwise outlive the grab and keep every later pass in grab mode.
+    abandonResize(window) {
+        const start = this._resizeStart;
+        this._resizeStart = null;
+        Logger.log(`Resize of ${window.get_id()} ended outside the mosaic`);
+        this._undoResizeBegin(window, start?.id === window.get_id() ? start : null);
+    }
+
+    _undoResizeBegin(window, start) {
+        if (start?.smartTarget) WindowState.set(window, 'targetSmartResizeSize', start.smartTarget);
+        if (start?.restoredTarget) WindowState.set(window, 'targetRestoredSize', start.restoredTarget);
         this._manualResizeWindowId = null;
         this._cancelResizeTick();
         this.tilingManager.isResizing = false;
         this.animationsManager.setResizingWindow(null);
-        return true;
     }
 
     _fixEdgeTiledSizesOnResizeEnd(window, zone, grabpo) {
