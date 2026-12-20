@@ -96,7 +96,7 @@ function allocationKey(participants, area) {
     return `${area.x},${area.y},${area.width},${area.height}|${parts.join(';')}`;
 }
 
-const NO_ALLOCATION_OPTS = Object.freeze({ overrideSize: null, favorFocused: false, sizesOnly: false });
+const NO_ALLOCATION_OPTS = Object.freeze({ overrideSize: null, favorFocused: false, sizesOnly: false, holdSize: null });
 
 export const TilingManager = GObject.registerClass({
     GTypeName: 'MosaicTilingManager',
@@ -2584,8 +2584,14 @@ export const TilingManager = GObject.registerClass({
         if (!victim) return false;
 
         Logger.log(`[TRANSIENT] overflow: latest arrival ${victim.get_id()} leaves the mosaic`);
-        this._extension.transientManager.add(victim, { foreground: victim.has_focus() });
+        this._extension.transientManager.add(victim, { foreground: victim.has_focus(), heldBy: this._resizedBy(protectedWindow) });
         return true;
+    }
+
+    // Shrinking the resized window to let the victim back in would undo the resize.
+    _resizedBy(protectedWindow) {
+        if (!protectedWindow) return null;
+        return protectedWindow.get_id() === this._animationsManager?.getResizingWindowId() ? protectedWindow : null;
     }
 
     _latestArrival(members, protectedWindow) {
@@ -3426,7 +3432,7 @@ export const TilingManager = GObject.registerClass({
         const { natural, preferred, min, threshold } = this._windowSizeBounds(w, tileArea);
         return {
             id,
-            fixed: this._isFixedParticipant(w, reference, resizingWindowId),
+            fixed: w === this._allocationOpts.holdSize || this._isFixedParticipant(w, reference, resizingWindowId),
             mruRank: mru.get(id) ?? Number.MAX_SAFE_INTEGER,
             current: { width: d.width, height: d.height },
             natural,
@@ -3675,11 +3681,11 @@ export const TilingManager = GObject.registerClass({
     // overrideSize only matters to a dry run that places the reference as a candidate.
     // favorFocused: the focused window takes from the others first. The memo ignores MRU, so later
     // passes on the same set keep that answer. sizesOnly keeps the arrangement on screen.
-    retileWithAllocation(workspace, monitor, reference = null, { dryRun = false, keepOversized = false, overrideSize = null, favorFocused = false, sizesOnly = false } = {}) {
+    retileWithAllocation(workspace, monitor, reference = null, { dryRun = false, keepOversized = false, overrideSize = null, favorFocused = false, sizesOnly = false, holdSize = null } = {}) {
         // A pass can run fit probes of its own before it allocates; those must hand the outer
         // pass its settings back, not clear them.
         const outer = this._allocationOpts;
-        this._allocationOpts = { overrideSize, favorFocused, sizesOnly };
+        this._allocationOpts = { overrideSize, favorFocused, sizesOnly, holdSize };
         try {
             return this.tileWorkspaceWindows(workspace, reference, monitor, keepOversized, false, dryRun);
         } finally {

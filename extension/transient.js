@@ -456,10 +456,10 @@ export const TransientManager = GObject.registerClass({
         return this.transientsOf(workspace, monitor).find(w => this.stateOf(w) === FOREGROUND) ?? null;
     }
 
-    add(window, { foreground, arriving = false }) {
+    add(window, { foreground, arriving = false, heldBy = null }) {
         if (this._records.has(window) || !isWindowAlive(window)) return;
-        Logger.log(`[TRANSIENT] add ${window.get_id()} foreground=${foreground}`);
-        const record = { state: null, signalIds: this._connectWindow(window) };
+        Logger.log(`[TRANSIENT] add ${window.get_id()} foreground=${foreground}` + (heldBy ? ` heldBy=${heldBy.get_id()}` : ''));
+        const record = { state: null, heldBy, signalIds: this._connectWindow(window) };
         this._records.set(window, record);
         WindowState.set(window, TRANSIENT, true);
         this._ext.windowHandler.handleExclusionStateChange(window);
@@ -588,7 +588,8 @@ export const TransientManager = GObject.registerClass({
         const scene = this._fitScene(workspace, monitor, mru);
         for (const id of order) {
             const window = byId.get(id);
-            if (!this._fitsAgain(workspace, monitor, window, scene + fitPart(window, mru))) continue;
+            const holdSize = this._heldSize(window, workspace, monitor);
+            if (!this._fitsAgain(workspace, monitor, window, scene + fitPart(window, mru), holdSize)) continue;
             // Pulling it in now yanks it off the cursor, and handing its slot to the next one would
             // break the MRU order; its grab-op-end retries.
             if (window === this._grabbed) return null;
@@ -598,16 +599,25 @@ export const TransientManager = GObject.registerClass({
             WindowState.set(window, 'restoreAnchorCenter', { cx: f.x + f.width / 2, cy: f.y + f.height / 2 });
             this.remove(window, { reason: 'rejoin' });
             WindowState.set(window, 'justReturnedFromExclusion', true);
-            return tiling.retileWithAllocation(workspace, monitor, window);
+            return tiling.retileWithAllocation(workspace, monitor, window, { holdSize });
         }
         return null;
     }
 
+    // A window sent out by a manual resize only comes back at the size the user picked.
+    _heldSize(window, workspace, monitor) {
+        const held = this._records.get(window)?.heldBy;
+        if (!held || !isWindowAlive(held) || held.get_workspace() !== workspace || held.get_monitor() !== monitor)
+            return null;
+        return this._ext.windowingManager.getMosaicOccupants(workspace, monitor).includes(held) ? held : null;
+    }
+
     // Every pass and the idle after it ask again; a dry run is a full layout search, so a "no" is
     // kept until anything it read changes.
-    _fitsAgain(workspace, monitor, window, signature) {
+    _fitsAgain(workspace, monitor, window, scene, holdSize) {
+        const signature = holdSize ? `${scene}@${holdSize.get_id()}` : scene;
         if (this._noFit.get(window) === signature) return false;
-        if (!this._ext.tilingManager.retileWithAllocation(workspace, monitor, window, { dryRun: true }).overflow) {
+        if (!this._ext.tilingManager.retileWithAllocation(workspace, monitor, window, { dryRun: true, holdSize }).overflow) {
             this._noFit.delete(window);
             return true;
         }
