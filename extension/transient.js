@@ -107,6 +107,20 @@ function easeFrom(actor, fromX, fromY) {
     actor.ease({ translation_x: 0, translation_y: 0, duration, mode: Clutter.AnimationMode.EASE_OUT_CUBIC });
 }
 
+// What a fit dry run reads from one window.
+function fitPart(window, mru) {
+    const f = window.get_frame_rect();
+    const size = key => {
+        const s = WindowState.get(window, key);
+        return s ? `${s.width}x${s.height}` : '';
+    };
+    return [window.get_id(), mru.get(window.get_id()), f.x, f.y, f.width, f.height, size('preferredSize'),
+        size('openingSize'), size('targetSmartResizeSize'), size('targetRestoredSize'),
+        WindowState.get(window, 'actualMinWidth'), WindowState.get(window, 'actualMinHeight'),
+        WindowState.get(window, 'edgeTilingState')?.zone,
+        window.maximized_horizontally, window.maximized_vertically, window.is_fullscreen()].join(',');
+}
+
 function applyTransform(actor, window, slot) {
     const t = stashTransform(actor, window, slot);
     actor.set_pivot_point(0, 0);
@@ -395,6 +409,7 @@ export const TransientManager = GObject.registerClass({
         this._dwell = null;
         this._focusId = global.display.connect('notify::focus-window', () => this._onFocusChanged());
         this._rejoinQueued = new Map();
+        this._noFit = new WeakMap();
         this._grabbed = null;
         this._grabMotionId = 0;
         this._displayIds = [
@@ -567,9 +582,10 @@ export const TransientManager = GObject.registerClass({
         const mru = this._ext.windowingManager.getMRUOrder(workspace);
         const byId = new Map(candidates.map(w => [w.get_id(), w]));
         const order = rejoinOrder(candidates.map(w => ({ id: w.get_id(), mruRank: mru.get(w.get_id()) })));
+        const scene = this._fitScene(workspace, monitor, mru);
         for (const id of order) {
             const window = byId.get(id);
-            if (tiling.retileWithAllocation(workspace, monitor, window, { dryRun: true }).overflow) continue;
+            if (!this._fitsAgain(workspace, monitor, window, scene + fitPart(window, mru))) continue;
             // Pulling it in now yanks it off the cursor, and handing its slot to the next one would
             // break the MRU order; its grab-op-end retries.
             if (window === this._grabbed) return null;
@@ -582,6 +598,24 @@ export const TransientManager = GObject.registerClass({
             return tiling.retileWithAllocation(workspace, monitor, window);
         }
         return null;
+    }
+
+    // Every pass and the idle after it ask again; a dry run is a full layout search, so a "no" is
+    // kept until anything it read changes.
+    _fitsAgain(workspace, monitor, window, signature) {
+        if (this._noFit.get(window) === signature) return false;
+        if (!this._ext.tilingManager.retileWithAllocation(workspace, monitor, window, { dryRun: true }).overflow) {
+            this._noFit.delete(window);
+            return true;
+        }
+        this._noFit.set(window, signature);
+        return false;
+    }
+
+    _fitScene(workspace, monitor, mru) {
+        const a = workspace.get_work_area_for_monitor(monitor);
+        const members = this._ext.windowingManager.getMosaicOccupants(workspace, monitor);
+        return [a.x, a.y, a.width, a.height, ...members.map(w => fitPart(w, mru)).sort()].join('|') + '#';
     }
 
     releaseAll() {
