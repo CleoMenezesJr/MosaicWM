@@ -3351,6 +3351,13 @@ export const TilingManager = GObject.registerClass({
             return;
         }
 
+        // A sacred return lands in its slot unconstrained, and the overview drops a grow-back's
+        // resize, so the frame can still be our own shrink. Learning it leaves nothing to grow back to.
+        if (MosaicConstraints.isOwnRequest(window, size)) {
+            Logger.log(`savePreferredSize: [SKIP] Window ${window.get_id()} at ${size.width}x${size.height}, a size the mosaic requested`);
+            return;
+        }
+
         const isExpansion = (size.width > current.width + 5) || (size.height > current.height + 5);
         const isContraction = (size.width < current.width - 5) || (size.height < current.height - 5);
         const isSmallChange = Math.abs(size.width - current.width) <= 2 && Math.abs(size.height - current.height) <= 2;
