@@ -108,6 +108,7 @@ export const EDGE_TILE_EXIT_SUPPRESSION_MS = RETILE_DELAY_MS + RESIZE_SETTLE_DEL
 export const RESIZE_CLAMP_SETTLE_WINDOW_MS = 1500; // Window age below which a clamp is treated as the client still settling
 export const RESIZE_CLAMP_VERIFY_DELAY_MS = 400; // Quiet time after a deferred clamp before the frame is committed as real
 export const RESIZE_CLAMP_MAX_WAIT_MS = 3000; // A frame that hasn't moved at all by now is a client ignoring the resize, not a slow one
+export const RESIZE_CLAMP_SILENT_MAX_MS = 10000; // A client that hasn't drawn once in this long is hung, not slow
 export const PIN_OVERFLOW_GRACE_MS = 300; // Overflow must survive this long before a pinned shape is dropped for good
 export const ISRESIZING_FLAG_RESET_MS = 2;
 // Mutter may skip the size-changed confirmation on a fast maximize/unmaximize toggle, so force the

@@ -22,6 +22,7 @@ export const ResizeHandler = GObject.registerClass({
 }, class ResizeHandler extends GObject.Object {
     _init(extension) {
         super._init();
+        this._commitWatches = new Map();
         this._ext = extension;
 
         this._sizeChanged = false;
@@ -111,31 +112,68 @@ export const ResizeHandler = GObject.registerClass({
     }
 
     // A frame that hasn't moved at all is either a slow client (some take well over a second)
-    // or one already at its minimum. Waiting costs the second a few seconds of overlap;
-    // committing early pins a false minimum on the first.
+    // or one already at its minimum. A client that answered has committed since we asked, so
+    // until it does there's nothing to learn, unless it never draws at all (hung). The real answer
+    // is the configure ack, which Mutter keeps private. A client that keeps committing without
+    // having read the request (a subsurface drawn from another thread) still falls back on the wait.
     _clientStillCatchingUp(window, rect) {
         const from = WindowState.get(window, 'targetSmartResizeFrom');
         const setAt = WindowState.get(window, 'targetSmartResizeSetAt');
         if (!from || setAt === undefined) return false;
         const unmoved = Math.abs(rect.width - from.width) <= 2 && Math.abs(rect.height - from.height) <= 2;
-        return unmoved && monotonicNow() - setAt < constants.RESIZE_CLAMP_MAX_WAIT_MS;
+        if (!unmoved) return false;
+        const committedAt = WindowState.get(window, 'lastCommitAt');
+        const silent = committedAt === undefined || committedAt <= setAt;
+        const limit = silent ? constants.RESIZE_CLAMP_SILENT_MAX_MS : constants.RESIZE_CLAMP_MAX_WAIT_MS;
+        return monotonicNow() - setAt < limit;
+    }
+
+    _watchCommits(window) {
+        if (this._commitWatches.has(window)) return;
+        const actor = window.get_compositor_private();
+        if (!actor) return;
+        const id = actor.connect('damaged', () => WindowState.set(window, 'lastCommitAt', monotonicNow()));
+        this._commitWatches.set(window, { actor, id });
+    }
+
+    _unwatchCommits(window) {
+        const watch = this._commitWatches.get(window);
+        if (!watch) return;
+        this._commitWatches.delete(window);
+        WindowState.remove(window, 'lastCommitAt');
+        if (!watch.actor.is_destroyed()) watch.actor.disconnect(watch.id);
     }
 
     // Only the tiler sends geometry; a silent client gets its frame committed
     // as truth once the over-target signals go quiet.
     armClampVerification(window, pendingSmartSize) {
-        this.disarmClampVerification(window);
+        this._cancelClampTimer(window);
+        this._watchCommits(window);
 
         const verifyId = this._timeoutRegistry.add(constants.RESIZE_CLAMP_VERIFY_DELAY_MS, () => {
             WindowState.remove(window, 'clampVerifyId');
-            if (!isWindowAlive(window)) return GLib.SOURCE_REMOVE;
-
             // Whatever resolved or replaced this target meanwhile owns the state now.
-            const current = WindowState.get(window, 'targetSmartResizeSize');
-            if (!current || current.width !== pendingSmartSize.width || current.height !== pendingSmartSize.height)
+            const current = isWindowAlive(window) ? WindowState.get(window, 'targetSmartResizeSize') : null;
+            if (!current || current.width !== pendingSmartSize.width || current.height !== pendingSmartSize.height) {
+                this.disarmClampVerification(window);
                 return GLib.SOURCE_REMOVE;
+            }
 
             const rect = window.get_frame_rect();
+            // Mutter drops our resizes while the overview is up, so the client never saw this target.
+            // The wait starts over once, from the first check after the overview is gone.
+            if (this._ext.isOverviewVisible()) {
+                WindowState.set(window, 'clampWaitHeld', true);
+                this.armClampVerification(window, pendingSmartSize);
+                return GLib.SOURCE_REMOVE;
+            }
+            if (WindowState.get(window, 'clampWaitHeld')) {
+                WindowState.remove(window, 'clampWaitHeld');
+                WindowState.set(window, 'targetSmartResizeFrom', { width: rect.width, height: rect.height });
+                WindowState.set(window, 'targetSmartResizeSetAt', monotonicNow());
+                this.armClampVerification(window, pendingSmartSize);
+                return GLib.SOURCE_REMOVE;
+            }
             if (this._clientStillCatchingUp(window, rect)) {
                 this.armClampVerification(window, pendingSmartSize);
                 return GLib.SOURCE_REMOVE;
@@ -145,6 +183,7 @@ export const ResizeHandler = GObject.registerClass({
                 this._commitClampedSize(window, pendingSmartSize, rect);
             } else {
                 WindowState.set(window, 'targetSmartResizeSize', null);
+                this.disarmClampVerification(window);
             }
             return GLib.SOURCE_REMOVE;
         }, 'resizeHandler_clampVerify');
@@ -152,6 +191,12 @@ export const ResizeHandler = GObject.registerClass({
     }
 
     disarmClampVerification(window) {
+        WindowState.remove(window, 'clampWaitHeld');
+        this._unwatchCommits(window);
+        this._cancelClampTimer(window);
+    }
+
+    _cancelClampTimer(window) {
         const verifyId = WindowState.get(window, 'clampVerifyId');
         if (verifyId === undefined) return;
         this._timeoutRegistry.remove(verifyId);
@@ -875,6 +920,7 @@ export const ResizeHandler = GObject.registerClass({
     }
 
     destroy() {
+        for (const window of [...this._commitWatches.keys()]) this._unwatchCommits(window);
         if (this._resizeDebounceTimeout) {
             this._timeoutRegistry.remove(this._resizeDebounceTimeout);
             this._resizeDebounceTimeout = null;
