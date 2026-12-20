@@ -32,6 +32,8 @@ export const DragHandler = GObject.registerClass({
         this._dragPositionChangedId = 0;
         this._positionIdle = 0;
         this._grabSprite = null;
+        this._grabStartRect = null;
+        this._grabMovedAway = false;
         this._untileTimeout = 0;
         this._pendingRelease = null;
         this._currentGrabOp = null;
@@ -104,6 +106,8 @@ export const DragHandler = GObject.registerClass({
     _grabOpBeginHandler = (_display, window, grabpo, sprite) => {
         if (this._pendingRelease) this._finishPendingRelease();
         this._grabSprite = sprite;
+        this._grabStartRect = isMoveGrabOp(grabpo) ? window.get_frame_rect() : null;
+        this._grabMovedAway = false;
         // Keyboard-driven grabs (Alt+F8 resize, Alt+Tab+move) skip the click overlay
         // entirely, so a miniature could otherwise be manipulated without ever restoring.
         if (WindowState.get(window, WindowState.IS_MINIATURE)) {
@@ -232,7 +236,8 @@ export const DragHandler = GObject.registerClass({
 
     _grabOpEndHandler = (_display, window, grabpo) => {
         this._currentGrabOp = null;
-        const target = window === this._draggedWindow && isMoveGrabOp(grabpo)
+        const target = window === this._draggedWindow && isMoveGrabOp(grabpo) &&
+            !this._grabWasCancelled(window)
             ? this._readCurrentDragTarget() : null;
         this._grabSprite = null;
         if (this._untileTimeout && target) {
@@ -241,6 +246,16 @@ export const DragHandler = GObject.registerClass({
         }
         this._finishGrab(window, grabpo, target);
     };
+
+    // Escape ends a move by putting the window back where the grab began, while a release
+    // leaves it under the pointer. A cancelled drag mustn't land in the zone it was over.
+    _grabWasCancelled(window) {
+        const start = this._grabStartRect;
+        this._grabStartRect = null;
+        const cancelled = !!start && this._grabMovedAway && window.get_frame_rect().equal(start);
+        if (cancelled) Logger.log(`Drag cancelled for window ${window.get_id()}, no drop`);
+        return cancelled;
+    }
 
     _clearUntileDelay() {
         this._timeoutRegistry.remove(this._untileTimeout);
@@ -440,6 +455,9 @@ export const DragHandler = GObject.registerClass({
     }
 
     _onDragPositionChanged() {
+        if (this._grabStartRect && !this._grabMovedAway && this._draggedWindow &&
+            !this._draggedWindow.get_frame_rect().equal(this._grabStartRect))
+            this._grabMovedAway = true;
         if (!this._draggedWindow || this._positionIdle) return;
 
         this._positionIdle = this._timeoutRegistry.addIdle(() => {
