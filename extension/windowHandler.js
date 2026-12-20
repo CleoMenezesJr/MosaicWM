@@ -924,8 +924,8 @@ export const WindowHandler = GObject.registerClass({
         return false;
     }
 
-    // A sacred (maximized/fullscreen) arrival, or a normal one landing where a sacred window
-    // already lives, gets its own workspace. {handled:true, result} when isolated.
+    // A sacred (maximized/fullscreen) arrival gets its own workspace; a normal one landing where a
+    // sacred window already lives stays there as a transient. {handled:true, result} when handled.
     async _ensureFitsSacred(window, workspace, monitor) {
         const isIncomingSacred = this.windowingManager.isMaximizedOrFullscreen(window);
         const hasExistingSacred = this.windowingManager.hasSacredWindow(workspace, monitor, window.get_id());
@@ -935,6 +935,14 @@ export const WindowHandler = GObject.registerClass({
 
         if (this._settleBornSacredInPlace(window, workspace, monitor,
             isIncomingSacred, hasExistingSacred, otherWindows)) {
+            return { handled: true, result: workspace };
+        }
+
+        // A maximized window already fills the mosaic, so a normal arrival is one that doesn't fit.
+        if (hasExistingSacred && !isIncomingSacred) {
+            Logger.log(`Window ${window.get_id()} opens over a sacred window; becomes transient`);
+            this.revealPendingEntrance(window);
+            this._ext.transientManager.add(window, { foreground: true, arriving: true });
             return { handled: true, result: workspace };
         }
 

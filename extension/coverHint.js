@@ -54,11 +54,16 @@ export class CoverHint {
         return members.filter(w => overlaps(w.get_frame_rect(), frame));
     }
 
-    // The mosaic's area is what its windows take up, gaps excluded. A transient smaller than that
-    // leaves enough of the mosaic in sight to read as what it is.
+    // Comparing areas isn't enough: a transient as big as the mosaic but narrower than it still
+    // leaves members in sight on both sides, and those already say the mosaic is there.
     _coversMosaic(frame, members) {
-        const area = r => r.width * r.height;
-        return area(frame) >= members.reduce((sum, w) => sum + area(w.get_frame_rect()), 0);
+        const rects = members.map(w => w.get_frame_rect());
+        const left = Math.min(...rects.map(r => r.x));
+        const top = Math.min(...rects.map(r => r.y));
+        const right = Math.max(...rects.map(r => r.x + r.width));
+        const bottom = Math.max(...rects.map(r => r.y + r.height));
+        return frame.x <= left && frame.y <= top &&
+            frame.x + frame.width >= right && frame.y + frame.height >= bottom;
     }
 
     _show(window, variant) {

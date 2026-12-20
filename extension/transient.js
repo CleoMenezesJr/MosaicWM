@@ -6,6 +6,8 @@ import GLib from 'gi://GLib';
 import GObject from 'gi://GObject';
 import Clutter from 'gi://Clutter';
 import Cogl from 'gi://Cogl';
+import Meta from 'gi://Meta';
+import Mtk from 'gi://Mtk';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
 import * as Logger from './logger.js';
@@ -408,6 +410,7 @@ export const TransientManager = GObject.registerClass({
         });
         this._dwell = null;
         this._focusId = global.display.connect('notify::focus-window', () => this._onFocusChanged());
+        this._backgroundPressId = global.stage.connect('captured-event', (_s, event) => this._onBackgroundPress(event));
         this._rejoinQueued = new Map();
         this._noFit = new WeakMap();
         this._grabbed = null;
@@ -783,6 +786,32 @@ export const TransientManager = GObject.registerClass({
             this.bringForward(focused);
     }
 
+    // Clicking the desktop leaves focus where it was, so the focus path alone never stashes. Focus
+    // goes to the mosaic instead: stashing in place would keep typing going to a window in the strip.
+    _onBackgroundPress(event) {
+        if (event.type() !== Clutter.EventType.BUTTON_PRESS || event.get_button() !== Clutter.BUTTON_PRIMARY)
+            return Clutter.EVENT_PROPAGATE;
+        if (Main.overview.visible || !(global.stage.get_event_actor(event) instanceof Meta.BackgroundActor))
+            return Clutter.EVENT_PROPAGATE;
+        const [x, y] = event.get_coords();
+        const monitor = global.display.get_monitor_index_for_rect(
+            new Mtk.Rectangle({ x: Math.floor(x), y: Math.floor(y), width: 1, height: 1 }));
+        const workspace = global.workspace_manager.get_active_workspace();
+        const front = this.foregroundOf(workspace, monitor);
+        if (!front) return Clutter.EVENT_PROPAGATE;
+
+        const mru = this._ext.windowingManager.getMRUOrder(workspace);
+        const rank = w => mru.get(w.get_id()) ?? Infinity;
+        const member = this._ext.windowingManager.getMosaicOccupants(workspace, monitor)
+            .sort((a, b) => rank(a) - rank(b))[0];
+        Logger.log(`[TRANSIENT] desktop click stashes ${front.get_id()}; focus to ${member?.get_id() ?? 'nobody'}`);
+        if (member)
+            member.activate(event.get_time());
+        else
+            this.stash(front);
+        return Clutter.EVENT_PROPAGATE;
+    }
+
     _rootOf(window) {
         const root = window?.find_root_ancestor();
         return root && root !== window ? root.get_id() : null;
@@ -794,6 +823,7 @@ export const TransientManager = GObject.registerClass({
             global.display.disconnect(this._focusId);
             this._focusId = 0;
         }
+        global.stage.disconnect(this._backgroundPressId);
         for (const id of this._displayIds) global.display.disconnect(id);
         this._displayIds = [];
         Main.overview.disconnect(this._overviewHidingId);

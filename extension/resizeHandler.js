@@ -455,6 +455,8 @@ export const ResizeHandler = GObject.registerClass({
         } else {
             // Window was never isolated (it was alone in its workspace), so there's
             // nothing to undo; just let the transition flags clear after it settles.
+            // Windows that opened over it waited as transients, and no tile pass runs
+            // here to offer them their way back in.
             const preferredSize = WindowState.get(window, 'preferredSize') || WindowState.get(window, 'openingSize');
             if (preferredSize) {
                 WindowState.set(window, 'targetRestoredSize', preferredSize);
@@ -462,6 +464,9 @@ export const ResizeHandler = GObject.registerClass({
             this._timeoutRegistry.add(constants.RESIZE_SETTLE_DELAY_MS, () => {
                 WindowState.remove(window, 'unmaximizing');
                 WindowState.remove(window, 'targetRestoredSize');
+                const workspace = window.get_workspace();
+                if (isWindowAlive(window) && workspace)
+                    this._ext.transientManager?.scheduleRejoin(workspace, window.get_monitor());
                 return GLib.SOURCE_REMOVE;
             }, 'resizeHandler_settleSoloUnmaximize');
         }
