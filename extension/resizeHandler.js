@@ -14,6 +14,7 @@ import { isResizeGrabOp } from './grabOps.js';
 import { isWorkspaceAlive, isWindowAlive } from './liveness.js';
 import { MosaicModel } from './mosaicModel.js';
 import { MosaicConstraints } from './mosaicConstraint.js';
+import { EvictionHint } from './evictionHint.js';
 
 import GObject from 'gi://GObject';
 
@@ -39,6 +40,7 @@ export const ResizeHandler = GObject.registerClass({
         this._pendingResizeTick = null;
         this._resizeTickCancel = null;
         this._queueDeferredRetiles = [];
+        this._evictionHint = new EvictionHint();
     }
 
     get windowingManager() { return this._ext.windowingManager; }
@@ -226,6 +228,7 @@ export const ResizeHandler = GObject.registerClass({
     onResizeEnd(window, grabpo, skipTiling) {
         // Keep resizingWindowId set during final retile to prevent animation jiggle
         Logger.log(`Resize ended for window ${window.get_id()}`);
+        this._evictionHint.clear();
         if (this._endUntouchedResize(window)) return;
 
         this._manualResizeWindowId = null;
@@ -286,6 +289,7 @@ export const ResizeHandler = GObject.registerClass({
     }
 
     _undoResizeBegin(window, start) {
+        this._evictionHint.clear();
         if (start?.smartTarget) WindowState.set(window, 'targetSmartResizeSize', start.smartTarget);
         if (start?.restoredTarget) WindowState.set(window, 'targetRestoredSize', start.restoredTarget);
         this._manualResizeWindowId = null;
@@ -314,7 +318,9 @@ export const ResizeHandler = GObject.registerClass({
         this._resizeInOverflow = false;
         this._resizeOverflowWindow = null;
         this.tilingManager.savePreferredSize(window);
-        this.tilingManager.retileWithAllocation(window.get_workspace(), window.get_monitor(), window, { keepOversized: true });
+        const workspace = window.get_workspace(), monitor = window.get_monitor();
+        this.tilingManager.evictForResize(window, workspace, monitor);
+        this.tilingManager.retileWithAllocation(workspace, monitor, window, { keepOversized: true });
     }
 
     onSizeChange = (_, win, mode) => {
@@ -807,12 +813,19 @@ export const ResizeHandler = GObject.registerClass({
         // Skip ghost detection right after smart resize to prevent false positives from unsettled rects.
         const hasUnsettledSmartResize = WindowState.get(window, 'targetSmartResizeSize') !== null;
 
-        if (!canFit && !this._resizeInOverflow && !isSolo && !hasUnsettledSmartResize) {
+        if (!canFit && !this._resizeInOverflow && !isSolo && !hasUnsettledSmartResize)
             this._holdMosaicForResize(window);
+        else
+            this._recoverAndTileDuringResize(window, workspace, monitor, mosaicWindows, canFit);
+        this._markEvictions(window, workspace, monitor);
+    }
+
+    _markEvictions(window, workspace, monitor) {
+        if (!this._resizeInOverflow) {
+            this._evictionHint.clear();
             return;
         }
-
-        this._recoverAndTileDuringResize(window, workspace, monitor, mosaicWindows, canFit);
+        this._evictionHint.show(this.tilingManager.predictResizeEvictions(window, workspace, monitor));
     }
 
     _holdMosaicForResize(window) {
@@ -954,6 +967,7 @@ export const ResizeHandler = GObject.registerClass({
             this._resizeDebounceTimeout = null;
         }
         this._cancelResizeTick();
+        this._evictionHint.clear();
         this._queueDeferredRetiles = [];
         this._manualResizeWindowId = null;
         this._resizeInOverflow = false;

@@ -177,3 +177,4 @@ export const TRANSIENT_COVER_HINT_HOLD_MS = 600;  // How long the cover hint sta
 export const TRANSIENT_COVER_FADE_OPACITY = 128;  // Lowest opacity of the fade hint
 export const TRANSIENT_COVER_FROST_OPACITY = 200;  // Lowest opacity of the frost hint; the blur does the rest
 export const TRANSIENT_COVER_FROST_RADIUS = 12;  // Peak blur radius of the frost hint
+export const RESIZE_EVICTION_DIM_BRIGHTNESS = -0.4;  // Darkening of the windows a resize release will send out

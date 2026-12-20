@@ -96,7 +96,7 @@ function allocationKey(participants, area) {
     return `${area.x},${area.y},${area.width},${area.height}|${parts.join(';')}`;
 }
 
-const NO_ALLOCATION_OPTS = Object.freeze({ overrideSize: null, favorFocused: false, sizesOnly: false, holdSize: null });
+const NO_ALLOCATION_OPTS = Object.freeze({ overrideSize: null, favorFocused: false, sizesOnly: false, holdSize: null, without: null });
 
 export const TilingManager = GObject.registerClass({
     GTypeName: 'MosaicTilingManager',
@@ -2237,6 +2237,8 @@ export const TilingManager = GObject.registerClass({
         let meta_windows = this._windowingManager.getMonitorWorkspaceWindows(workspace, monitor)
             .filter(w => !this._windowingManager.isExcluded(w))
             .filter(w => !WindowState.get(w, 'pendingInQueue') && !WindowState.get(w, 'awaitingRestoredSize'));
+        const without = this._allocationOpts.without;
+        if (without) meta_windows = meta_windows.filter(w => !without.has(w));
 
         if (window && excludeFromTiling) {
             const windowId = window.get_id();
@@ -2586,6 +2588,32 @@ export const TilingManager = GObject.registerClass({
         Logger.log(`[TRANSIENT] overflow: latest arrival ${victim.get_id()} leaves the mosaic`);
         this._extension.transientManager.add(victim, { foreground: victim.has_focus(), heldBy: this._resizedBy(protectedWindow) });
         return true;
+    }
+
+    predictResizeEvictions(window, workspace, monitor) {
+        const out = new Set();
+        const edgeTiled = new Set((this._edgeTilingManager?.getEdgeTiledWindows(workspace, monitor) ?? []).map(t => t.window));
+        for (;;) {
+            const members = this._eligibleTileWindows(workspace, monitor, null, false)
+                .filter(w => !out.has(w) && !edgeTiled.has(w) && isWindowAlive(w));
+            if (members.length <= 1) break;
+            const without = out.size > 0 ? out : null;
+            if (!this.retileWithAllocation(workspace, monitor, window, { dryRun: true, keepOversized: true, without }).overflow) break;
+            const victim = this._latestArrival(members, window);
+            if (!victim) break;
+            out.add(victim);
+        }
+        return [...out];
+    }
+
+    // All at once: a pass after the first leaves would have no resize to hold, so it would shrink
+    // the resized window instead of sending the next one out.
+    evictForResize(window, workspace, monitor) {
+        const transients = this._extension.transientManager;
+        for (const victim of this.predictResizeEvictions(window, workspace, monitor)) {
+            Logger.log(`[TRANSIENT] resize release: ${victim.get_id()} leaves the mosaic`);
+            transients.add(victim, { foreground: victim.has_focus(), heldBy: window });
+        }
     }
 
     // Shrinking the resized window to let the victim back in would undo the resize.
@@ -3621,15 +3649,19 @@ export const TilingManager = GObject.registerClass({
             !pool.some(w => WindowState.get(w, 'restoreAnchorCenter'));
     }
 
+    // A dry run that adds a candidate or leaves windows out asks about a mosaic that doesn't
+    // exist yet; remembering it would evict the answer for the one that does.
+    _isHypotheticalPool(pool, metaWindows) {
+        return pool !== metaWindows || !!this._allocationOpts.without;
+    }
+
     // A dry run's reference may not be on this workspace yet (sacred return), so it's placed like
     // canFitWindow does. An edge preview knows where the dragged window lands, so the rest can give
     // way now; any other drag leaves sizes alone until the drop.
     _runAllocation(metaWindows, descriptors, tileArea, workspace, reference, apply) {
         if (this.isDragging && !(this.dragRemainingSpace && this._dragAllocationAllowed)) return null;
         const pool = this._allocationPool(metaWindows, descriptors, reference, apply);
-        // A dry run that adds a candidate asks about a mosaic that doesn't exist yet; remembering it
-        // would evict the answer for the one that does.
-        const hasCandidate = pool !== metaWindows;
+        const hasCandidate = this._isHypotheticalPool(pool, metaWindows);
 
         const resizingWindowId = this._animationsManager?.getResizingWindowId() ?? null;
         const participants = this._allocationParticipants(pool, descriptors, tileArea, workspace, reference, resizingWindowId);
@@ -3681,11 +3713,11 @@ export const TilingManager = GObject.registerClass({
     // overrideSize only matters to a dry run that places the reference as a candidate.
     // favorFocused: the focused window takes from the others first. The memo ignores MRU, so later
     // passes on the same set keep that answer. sizesOnly keeps the arrangement on screen.
-    retileWithAllocation(workspace, monitor, reference = null, { dryRun = false, keepOversized = false, overrideSize = null, favorFocused = false, sizesOnly = false, holdSize = null } = {}) {
+    retileWithAllocation(workspace, monitor, reference = null, { dryRun = false, keepOversized = false, overrideSize = null, favorFocused = false, sizesOnly = false, holdSize = null, without = null } = {}) {
         // A pass can run fit probes of its own before it allocates; those must hand the outer
         // pass its settings back, not clear them.
         const outer = this._allocationOpts;
-        this._allocationOpts = { overrideSize, favorFocused, sizesOnly, holdSize };
+        this._allocationOpts = { overrideSize, favorFocused, sizesOnly, holdSize, without };
         try {
             return this.tileWorkspaceWindows(workspace, reference, monitor, keepOversized, false, dryRun);
         } finally {
