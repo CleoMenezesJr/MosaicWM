@@ -1,83 +1,34 @@
 // Copyright 2026 Cleo Menezes Jr.
 // SPDX-License-Identifier: GPL-2.0-or-later
-// One MRU-weighted scale sizes every window and miniature in a mosaic
+// One MRU-weighted scale sizes every window in a mosaic
 
 import * as constants from './constants.js';
 
-const longest = s => Math.max(s.width, s.height);
+// A window shrinks by one scale on both axes, so it keeps its shape. The walk ends where the first
+// axis reaches its min; going on would squash it.
+const scaleAtMin = p => Math.min(1, Math.max(
+    p.min.width / p.preferred.width, p.min.height / p.preferred.height));
 
-function legsOf(p) {
-    const legA = Math.max(p.preferred.width - p.min.width, p.preferred.height - p.min.height, 0);
-    const legB = Math.max(0, longest(fitInto(p.aspectRef, p.min)) - longest(p.floor));
-    return { legA, total: legA + legB };
+// Travel in px of the longer side over the whole walk, so the search grid stays in px.
+const legOf = p => Math.round((1 - scaleAtMin(p)) * Math.max(p.preferred.width, p.preferred.height));
+
+const scaleAt = (p, pos) => 1 - (1 - scaleAtMin(p)) * Math.min(1, pos);
+
+// Whichever axis reaches its threshold first stops the walk; past that the window leaves the mosaic
+// instead of shrinking further.
+export function limitOf(p) {
+    if (legOf(p) === 0) return 0;
+    const atThreshold = Math.max(p.threshold.width / p.preferred.width, p.threshold.height / p.preferred.height);
+    return Math.max(0, Math.min(1, (1 - atThreshold) / (1 - scaleAtMin(p))));
 }
 
-function fitInto(ref, box) {
-    const k = Math.min(1, box.width / ref.width, box.height / ref.height);
-    return { width: Math.round(ref.width * k), height: Math.round(ref.height * k) };
-}
-
-const lerp = (a, b, t) => ({
-    width: Math.round(a.width + (b.width - a.width) * t),
-    height: Math.round(a.height + (b.height - a.height) * t),
-});
-
-// Whichever axis reaches its threshold first decides; a thumbnail can't be half a window.
-export function axisOf(p) {
-    const { legA, total } = legsOf(p);
-    if (total === 0 || legA === 0) return { total, pLim: 0 };
-    const crossAt = axis => {
-        const span = p.preferred[axis] - p.min[axis];
-        return span > 0 ? (p.preferred[axis] - p.threshold[axis]) / span : 1;
+export function sizeFor(p, pos) {
+    if (legOf(p) === 0) return { ...p.preferred };
+    const k = scaleAt(p, pos);
+    return {
+        width: Math.max(p.min.width, Math.round(p.preferred.width * k)),
+        height: Math.max(p.min.height, Math.round(p.preferred.height * k)),
     };
-    const t = Math.max(0, Math.min(1, crossAt('width'), crossAt('height')));
-    return { total, pLim: Math.max(t, visibleShrinkAt(p)) * legA / total };
-}
-
-// A thumbnail close to its frame's size frees almost nothing and looks like the window itself.
-// Taken off preferred, since the frame is what this cap shrinks; it'd ratchet down each pass.
-function visibleShrinkAt(p) {
-    const at = axis => {
-        const span = p.preferred[axis] - p.min[axis];
-        if (span <= 0) return Infinity;
-        return (p.preferred[axis] - constants.MINIATURE_MAX_SCALE * p.preferred[axis]) / span;
-    };
-    const t = Math.min(at('width'), at('height'));
-    return Number.isFinite(t) ? Math.max(0, Math.min(1, t)) : 0;
-}
-
-// The mode never alters the size the walk requested; a thumbnail only needs its frame's
-// proportions, since the actor scales uniformly.
-export function sizeFor(p, mode, pos) {
-    const { legA, total } = legsOf(p);
-    const pA = total > 0 ? legA / total : 1;
-    if (pos <= pA || pA >= 1) {
-        const fit = lerp(p.preferred, p.min, pA > 0 ? Math.min(1, pos / pA) : 0);
-        return mode === 'window' ? fit : visiblyShrunk(p, fitInto(p.aspectRef, fit));
-    }
-    const start = longest(fitInto(p.aspectRef, p.min));
-    const g = (pos - pA) / (1 - pA);
-    const k = (start + (longest(p.floor) - start) * g) / longest(p.aspectRef);
-    return visiblyShrunk(p, { width: Math.round(p.aspectRef.width * k), height: Math.round(p.aspectRef.height * k) });
-}
-
-// The crossing cap is based on preferred, so a frame already below it would cross at ~1.0 scale.
-function visiblyShrunk(p, size) {
-    return fitInto(size, {
-        width: Math.floor(constants.MINIATURE_MAX_SCALE * p.aspectRef.width),
-        height: Math.floor(constants.MINIATURE_MAX_SCALE * p.aspectRef.height),
-    });
-}
-
-// A thumbnail returns only once it clears the threshold by the margin; returning right at it would
-// let rounding flip the window each pass.
-export function resolveMode(p, pos, { restoreMarginPx, allowRestore }) {
-    if (p.capAtThreshold) return 'window';
-    const { total, pLim } = axisOf(p);
-    if (p.mode !== 'thumbnail') return pos > pLim ? 'thumbnail' : 'window';
-    if (!allowRestore) return 'thumbnail';
-    const restoreAt = Math.max(0, pLim - (total > 0 ? restoreMarginPx / total : 0));
-    return pos <= restoreAt ? 'window' : 'thumbnail';
 }
 
 const byRecency = (a, b) => (a.mruRank - b.mruRank) || (a.id - b.id);
@@ -89,42 +40,15 @@ export function ratesOf(participants, slope) {
     const rates = new Map(participants.map(p => [p.id, 0]));
     const n = eligible.length;
     eligible.forEach((p, i) => rates.set(p.id, 1 + slope * (n > 1 ? i / (n - 1) : 0)));
-    // Age only has to choose which window crosses into a thumbnail first. Among thumbnails it
-    // simply sent the oldest to the floor while the others kept their size.
-    const thumbs = eligible.filter(p => p.mode === 'thumbnail' && !p.capAtThreshold);
-    if (thumbs.length === 0) return rates;
-    const shared = thumbs.reduce((sum, p) => sum + rates.get(p.id), 0) / thumbs.length;
-    for (const p of thumbs) rates.set(p.id, shared);
     return rates;
 }
 
-function entriesAt(participants, rates, s, opts) {
-    const entries = participants.map(p => {
-        if (p.fixed) return { id: p.id, mode: p.mode, size: { ...p.current }, pos: null };
-        let pos = Math.min(1, s * rates.get(p.id));
-        if (p.capAtThreshold) pos = Math.min(pos, axisOf(p).pLim);
-        const mode = resolveMode(p, pos, opts);
-        return { id: p.id, mode, size: sizeFor(p, mode, pos), pos };
+function entriesAt(participants, rates, s) {
+    return participants.map(p => {
+        if (p.fixed) return { id: p.id, size: { ...p.current }, pos: null };
+        const pos = Math.min(limitOf(p), p.maxPos ?? 1, s * rates.get(p.id));
+        return { id: p.id, size: sizeFor(p, pos), pos };
     });
-    holdRestoresToRecency(participants, entries);
-    return entries;
-}
-
-// Thumbnails share a single rate, so which clears its threshold first rests on geometry; the newest
-// still must come back first. A thumbnail is never larger than the window at the same pos, so
-// holding one back can't break the fit. One with no window range (pLim 0) never comes back while
-// anything shrinks, so it would hold every older one back for good.
-function holdRestoresToRecency(participants, entries) {
-    const byId = new Map(entries.map(e => [e.id, e]));
-    let blocked = false;
-    for (const p of participants.filter(q => q.mode === 'thumbnail' && !q.fixed && !q.capAtThreshold).sort(byRecency)) {
-        const e = byId.get(p.id);
-        if (blocked && e.mode === 'window') {
-            e.mode = 'thumbnail';
-            e.size = sizeFor(p, 'thumbnail', e.pos);
-        }
-        if (e.mode === 'thumbnail' && axisOf(p).pLim > 0) blocked = true;
-    }
 }
 
 // Assumes fit only gets easier as s grows. A prior s brackets the answer in two probes when little
@@ -173,70 +97,62 @@ export function allocate({
     participants,
     fits,
     previousS = null,
-    allowRestore = true,
-    restoreMarginPx = constants.MINIATURE_RESTORE_HYSTERESIS_PX,
     slope = constants.ALLOCATOR_MRU_RATE_SLOPE,
     tolerancePx = constants.FIT_SCALE_SEARCH_TOLERANCE_PX,
+    steal = 0,
 }) {
-    // Each extra run (crossing settle, head hold, one-as-window) starts from the s the last one
-    // found; they land within a step or two of each other, so the prior answer saves a full search.
+    // The head-hold run starts from the s the free run found; they land within a step or two.
     let warm = previousS;
-    const once = pool => {
-        const result = allocateOnce(pool, fits, warm, { restoreMarginPx, allowRestore }, slope, tolerancePx);
+    const run = pool => {
+        const result = allocateOnce(pool, fits, warm, slope, tolerancePx);
         if (result.fits) warm = result.s;
         return result;
     };
-    const run = pool => settleCrossings(pool, once);
     const free = run(participants);
     if (!free.fits) return free;
-    return holdHeadAtPreferred(participants, run, free) ?? holdOneAsWindow(participants, run, free);
+    return holdHeadAtPreferred(participants, run) ?? growHead(participants, free, run, steal, tolerancePx) ?? free;
 }
 
-// A window entering thumbnail territory still advanced at its window rate, so the following pass,
-// seeing it that way, resized every thumbnail once more. Scaling it here as one is what that pass
-// finds.
-function settleCrossings(pool, once) {
-    const first = once(pool);
-    if (!first.fits) return first;
-    const crossed = new Set(pool.filter(p => !p.fixed && p.mode === 'window' &&
-        first.entries.get(p.id).mode === 'thumbnail').map(p => p.id));
-    if (crossed.size === 0) return first;
-    const second = once(pool.map(p => (crossed.has(p.id) ? { ...p, mode: 'thumbnail' } : p)));
-    const settled = second.fits && [...crossed].every(id => second.entries.get(id).mode === 'thumbnail');
-    return settled ? second : first;
-}
-
-// With a shared s the newest always yields a little, even when an older thumbnail remains far above
-// its floor. It's held only when no window of the free fit must become a thumbnail for it.
-function holdHeadAtPreferred(participants, run, free) {
+// With a shared s the newest always yields a little, even when the others could take all of it.
+function holdHeadAtPreferred(participants, run) {
     const head = [...participants].sort(byRecency)[0];
-    if (!head || head.fixed || free.entries.get(head.id).mode !== 'window') return null;
-    const r = run(participants.map(p => (p === head ? { ...p, mode: 'window', fixed: true, current: p.preferred } : p)));
-    if (!r.fits) return null;
-    const costsAWindow = participants.some(p =>
-        free.entries.get(p.id).mode === 'window' && r.entries.get(p.id).mode === 'thumbnail');
-    return costsAWindow ? null : r;
+    if (!head || head.fixed) return null;
+    const r = run(participants.map(p => (p === head ? { ...p, fixed: true, current: p.preferred } : p)));
+    return r.fits ? r : null;
 }
 
-// A mosaic containing only thumbnails has nothing to display. Newest first; one that cannot fit as
-// a window even with everyone else at the floor passes the spot to the next, and when none can, the
-// all-thumbnail fit still beats overflowing.
-function holdOneAsWindow(participants, run, free) {
-    if ([...free.entries.values()].some(e => e.mode === 'window')) return free;
-    if (participants.some(p => p.capAtThreshold || (p.fixed && p.mode === 'window'))) return free;
-    for (const held of participants.filter(p => !p.fixed).sort(byRecency)) {
-        const r = run(participants.map(p => (p === held ? { ...p, capAtThreshold: true } : p)));
-        if (r.fits) return r;
-    }
-    return free;
+// Short of preferred, the newest still takes what the others can spare: each gives at most `steal`
+// of the size the shared s gave it, never past its threshold.
+function growHead(participants, free, run, steal, tolerancePx) {
+    const head = [...participants].sort(byRecency)[0];
+    const freePos = free.entries.get(head?.id)?.pos;
+    if (!head || head.fixed || steal <= 0 || !freePos) return null;
+
+    const capped = participants.map(p => {
+        if (p === head || p.fixed) return p;
+        const k = scaleAt(p, free.entries.get(p.id).pos) * (1 - steal);
+        return { ...p, maxPos: Math.max(0, (1 - k) / (1 - scaleAtMin(p))) };
+    });
+    let best = null;
+    const probe = t => {
+        const size = sizeFor(head, t * freePos);
+        const r = run(capped.map(p => (p === head ? { ...p, fixed: true, current: size } : p)));
+        if (r.fits && (!best || t < best.t)) best = { t, r, size };
+        return r.fits;
+    };
+    const t = searchSmallestFit(probe, tolerancePx / Math.max(1, freePos * legOf(head)), null);
+    if (t === null || t >= 1 || !best) return null;
+    best.r.entries.set(head.id, { id: head.id, size: best.size, pos: best.t * freePos });
+    best.r.grown = { id: head.id, from: free.entries.get(head.id).size, to: best.size };
+    return best.r;
 }
 
-function allocateOnce(pool, fits, previousS, opts, slope, tolerancePx) {
+function allocateOnce(pool, fits, previousS, slope, tolerancePx) {
     const rates = ratesOf(pool, slope);
-    const at = s => entriesAt(pool, rates, s, opts);
+    const at = s => entriesAt(pool, rates, s);
     const probe = s => fits(at(s).map(e => ({ id: e.id, width: e.size.width, height: e.size.height })));
 
-    const span = Math.max(1, ...pool.filter(p => !p.fixed).map(p => rates.get(p.id) * axisOf(p).total));
+    const span = Math.max(1, ...pool.filter(p => !p.fixed).map(p => rates.get(p.id) * legOf(p)));
     const s = searchSmallestFit(probe, tolerancePx / span, previousS);
     const entries = new Map(at(s ?? 1).map(e => [e.id, e]));
     return { fits: s !== null, s: s ?? 1, entries };

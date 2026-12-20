@@ -8,14 +8,12 @@ import Meta from 'gi://Meta';
 import * as constants from './constants.js';
 import { TileZone, ZONE_SIDE, ZONE_HALF, ZONE_VERTICAL_PAIR, SIDE_ZONES } from './constants.js';
 import * as WindowState from './windowState.js';
-import { IS_MINIATURE, ANIMATING_MINIATURE, MINIATURE_ANIM_KIND } from './windowState.js';
-import { moveWindowToWorkspace } from './workspaceMove.js';
-import { getMiniatureSize } from './miniature.js';
 import { MosaicModel } from './mosaicModel.js';
 import { MosaicConstraints } from './mosaicConstraint.js';
 import { frameMinSize, frameMaxSize } from './sizeHints.js';
 import { splitAlongAxis } from './mosaicTileGroup.js';
 import { monotonicNow } from './timing.js';
+import { isWindowAlive } from './liveness.js';
 
 import GObject from 'gi://GObject';
 
@@ -31,7 +29,6 @@ export const EdgeTilingManager = GObject.registerClass({
         this._animationsManager = null;
         this._tilingManager = null;
         this._windowingManager = null;
-        this._miniatureManager = null;
         this._timeoutRegistry = null;
         this._lastRemoveTileAt = null;
     }
@@ -68,7 +65,6 @@ export const EdgeTilingManager = GObject.registerClass({
         this._animationsManager = null;
         this._tilingManager = null;
         this._windowingManager = null;
-        this._miniatureManager = null;
         this._timeoutRegistry = null;
     }
 
@@ -82,17 +78,19 @@ export const EdgeTilingManager = GObject.registerClass({
         );
     }
 
-    _hasEdgeTiledWindowsOnSide(workspace, side, monitor) {
+    _hasEdgeTiledWindowsOnSide(workspace, side, monitor, exclude = null) {
         if (!workspace) return false;
 
         // WeakMap cannot be iterated in GJS; query workspace windows instead
         return workspace.list_windows().some(win => {
+            if (win === exclude) return false;
             const state = WindowState.get(win, 'edgeTilingState');
             return win.get_monitor() === monitor && state && ZONE_SIDE[state.zone] === side;
         });
     }
 
-    detectZone(cursorX, cursorY, workArea, workspace, monitor) {
+    // exclude: the dragged window, which can't be its own partner on a side.
+    detectZone(cursorX, cursorY, workArea, workspace, monitor, exclude = null) {
         const threshold = constants.EDGE_TILING_THRESHOLD;
 
         if (cursorY < workArea.y + threshold) {
@@ -100,19 +98,19 @@ export const EdgeTilingManager = GObject.registerClass({
         }
 
         if (cursorX < workArea.x + threshold) {
-            return this._sideZone('left', cursorY, workArea, workspace, monitor);
+            return this._sideZone('left', cursorY, workArea, workspace, monitor, exclude);
         }
         if (cursorX > workArea.x + workArea.width - threshold) {
-            return this._sideZone('right', cursorY, workArea, workspace, monitor);
+            return this._sideZone('right', cursorY, workArea, workspace, monitor, exclude);
         }
         return TileZone.NONE;
     }
 
     // A side offers quarters only once something tiles there; an empty side's
     // whole edge reads as the full half, no matter the cursor's vertical spot.
-    _sideZone(side, cursorY, workArea, workspace, monitor) {
+    _sideZone(side, cursorY, workArea, workspace, monitor, exclude) {
         const zones = SIDE_ZONES[side];
-        if (!this._hasEdgeTiledWindowsOnSide(workspace, side, monitor)) return zones.full;
+        if (!this._hasEdgeTiledWindowsOnSide(workspace, side, monitor, exclude)) return zones.full;
 
         const thirdY = workArea.height / 3;
         const relY = cursorY - workArea.y;
@@ -281,9 +279,11 @@ export const EdgeTilingManager = GObject.registerClass({
             w.window_type === Meta.WindowType.NORMAL
         );
 
+        // Transients, minimized and always-on-top windows aren't mosaic members, so nothing here
+        // may pair, swap with or count them.
         return windows.filter(w => {
             const state = this.getWindowState(w);
-            return !state || state.zone === TileZone.NONE;
+            return (!state || state.zone === TileZone.NONE) && !this._windowingManager?.isExcluded(w);
         });
     }
 
@@ -533,22 +533,13 @@ export const EdgeTilingManager = GObject.registerClass({
     }
 
     // Can this window fill a zone by resizing? A max-size cap below the zone forbids it, so it
-    // stays in the mosaic (miniaturized) rather than a half-tile.
+    // stays in the mosaic rather than a half-tile.
     isEdgeTileable(window, zoneRect) {
         if (!this._canResize(window)) return false;
         const max = zoneRect ? frameMaxSize(window) : null;
         if (max && (max.width < zoneRect.width || max.height < zoneRect.height))
             return false;
         return true;
-    }
-
-    // Edge tiling and miniaturization are exclusive. Keep the actor's transform as-is, since
-    // animateWindow eases from it; stale anim keys would make it skip the scale ease.
-    _dropMiniature(window) {
-        if (!this._miniatureManager || !WindowState.get(window, IS_MINIATURE)) return;
-        this._miniatureManager.destroyMiniature(window);
-        WindowState.remove(window, ANIMATING_MINIATURE);
-        WindowState.remove(window, MINIATURE_ANIM_KIND);
     }
 
     checkQuarterExpansion(workspace, monitor) {
@@ -633,10 +624,6 @@ export const EdgeTilingManager = GObject.registerClass({
         this._windowingManager = windowingManager;
     }
 
-    setMiniatureManager(miniatureManager) {
-        this._miniatureManager = miniatureManager;
-    }
-
     _canResize(window, targetWidth, targetHeight, aboutToUnmaximize = false) {
         if (window.window_type !== 0) { // Meta.WindowType.NORMAL
             Logger.log(`Window type ${window.window_type} is not suitable for edge tiling`);
@@ -694,6 +681,7 @@ export const EdgeTilingManager = GObject.registerClass({
             return true;
         }
 
+        zone = this._withoutLoneQuarter(window, zone, monitor);
         const rect = this.getZoneRect(zone, workArea, window, monitor);
         if (!rect) {
             Logger.log(`Invalid zone ${zone}`);
@@ -718,36 +706,49 @@ export const EdgeTilingManager = GObject.registerClass({
             Logger.log(`Converting FULL tile ${fullToQuarterConversion.window.get_id()} to quarter zone ${fullToQuarterConversion.newZone}, preserving width=${savedFullTileWidth}px`);
         }
 
+        // The zone is the intent and holds from now on: a swap, an untile or a quarter expansion
+        // that runs before the placement below must see where this window is going.
+        const state = WindowState.get(window, 'edgeTilingState');
+        state.zone = zone;
+
         window.unmaximize();
 
         this._timeoutRegistry.addIdle(() => {
-            this._dropMiniature(window);
-            // The zone now sets this window's frame, so a leftover smart-resize target would only
-            // make the clamp detector learn a false minimum against it.
-            WindowState.remove(window, 'targetSmartResizeSize');
-
-            this._placeTiledWindow(window, rect);
-            this.setupResizeListener(window);
-
-            const state = WindowState.get(window, 'edgeTilingState');
-            if (state) state.zone = zone;
-
-            Logger.log(`Applied edge tile zone ${zone} to window ${winId}`);
-
-            if (fullToQuarterConversion && savedFullTileWidth) {
-                this._splitSideIntoQuarters(window, zone, rect, workArea, workspace, monitor,
-                    fullToQuarterConversion, savedFullTileWidth);
-            }
-
-            if (!skipOverflowCheck) {
-                const remSpace = this.calculateRemainingSpace(
-                    window.get_workspace(), window.get_monitor());
-                this._handleMosaicOverflow(window, zone, remSpace);
+            // Untiled or sent elsewhere meanwhile; placing it now would undo that.
+            if (WindowState.get(window, 'edgeTilingState') === state && state.zone === zone) {
+                this._placeTile(window, zone, rect, skipOverflowCheck, () =>
+                    fullToQuarterConversion && savedFullTileWidth && this._splitSideIntoQuarters(window, zone, rect,
+                        workArea, workspace, monitor, fullToQuarterConversion, savedFullTileWidth));
             }
             return GLib.SOURCE_REMOVE;
         });
 
         return true;
+    }
+
+    // A side holds one tile across its height or two quarters, never a quarter by itself.
+    _withoutLoneQuarter(window, zone, monitor) {
+        const side = ZONE_SIDE[zone];
+        if (!ZONE_HALF[zone] || this._hasEdgeTiledWindowsOnSide(window.get_workspace(), side, monitor, window))
+            return zone;
+        return SIDE_ZONES[side].full;
+    }
+
+    _placeTile(window, zone, rect, skipOverflowCheck, split) {
+        // The zone now sets this window's frame, so a leftover smart-resize target would only
+        // make the clamp detector learn a false minimum against it.
+        WindowState.remove(window, 'targetSmartResizeSize');
+
+        this._placeTiledWindow(window, rect);
+        this.setupResizeListener(window);
+
+        Logger.log(`Applied edge tile zone ${zone} to window ${window.get_id()}`);
+        split();
+
+        if (!skipOverflowCheck) {
+            const remSpace = this.calculateRemainingSpace(window.get_workspace(), window.get_monitor());
+            this._handleMosaicOverflow(window, zone, remSpace);
+        }
     }
 
     _placeTiledWindow(window, rect) {
@@ -760,13 +761,6 @@ export const EdgeTilingManager = GObject.registerClass({
             return;
         }
 
-        // Nothing animates the leftover miniature transform away here, so remove it manually.
-        const actor = window.get_compositor_private();
-        if (actor) {
-            actor.remove_all_transitions();
-            actor.set_scale(1, 1);
-            actor.set_translation(0, 0, 0);
-        }
         MosaicConstraints.commitRegion(window, rect);
     }
 
@@ -883,7 +877,8 @@ export const EdgeTilingManager = GObject.registerClass({
         place(conversion.window, { x: convertedRect.x, y: partnerY, width: convertedRect.width, height: partnerFinal });
     }
 
-    removeTile(window, callback = null, grabPosition = null) {
+    // from: the workspace the tile was on, for a window that has already left it.
+    removeTile(window, callback = null, grabPosition = null, from = null) {
         const winId = window.get_id();
         const savedState = WindowState.get(window, 'edgeTilingState');
 
@@ -924,7 +919,7 @@ export const EdgeTilingManager = GObject.registerClass({
         this._releaseAutoTileLinks(window);
 
         if (isQuarterZone(savedZone)) {
-            this._expandAdjacentQuarterToFull(window, savedZone);
+            this._expandAdjacentQuarterToFull(window, savedZone, from);
         }
 
         if (window.is_maximized()) {
@@ -992,13 +987,13 @@ export const EdgeTilingManager = GObject.registerClass({
     }
 
     // The quarter stacked against the departing one now has the entire side to itself.
-    _expandAdjacentQuarterToFull(window, savedZone) {
+    _expandAdjacentQuarterToFull(window, savedZone, from = null) {
         Logger.log(`Quarter tile ${window.get_id()} leaving zone ${savedZone}`);
 
         const adjacentZone = this._getAdjacentQuarterZone(savedZone);
         if (!adjacentZone) return;
 
-        const workspace = this._tilingWorkspace(window);
+        const workspace = from ?? this._tilingWorkspace(window);
         const monitor = window.get_monitor();
         const adjacentWindow = this._findWindowInZone(adjacentZone, workspace, monitor);
         if (!adjacentWindow) return;
@@ -1018,8 +1013,7 @@ export const EdgeTilingManager = GObject.registerClass({
 
     _restoreFrameAfterUntile(window, savedWidth, savedHeight, grabPosition) {
         // Bring back the pre-tiling size unchanged. Whether it still fits is the mosaic's call, and
-        // it
-        // shrinks or miniaturizes accordingly; shrinking early here would lose the size for good.
+        // it shrinks or leaves accordingly; shrinking early here would lose the size for good.
         let restoredX;
         let restoredY;
         if (grabPosition) {
@@ -1035,26 +1029,12 @@ export const EdgeTilingManager = GObject.registerClass({
         }
 
         Logger.log(`removeTile: Restoring window ${window.get_id()} to size ${savedWidth}x${savedHeight} at (${restoredX}, ${restoredY})`);
-        MosaicConstraints.commitRegion(window, { x: restoredX, y: restoredY, width: savedWidth, height: savedHeight });
-    }
-
-    _evacuateMosaicToNewWorkspace(mosaicWindows, workspace, monitor) {
-        Logger.log(`Both sides edge-tiled - moving ${mosaicWindows.length} mosaic windows to new workspace`);
-        const newWorkspace = this._windowingManager.createOrReuseAdjacentWorkspace(workspace);
-
-        for (const mosaicWindow of mosaicWindows) {
-            moveWindowToWorkspace(mosaicWindow, newWorkspace, 'edge-evacuation');
-        }
-
-        this._timeoutRegistry.add(constants.REVERSE_RESIZE_PROTECTION_MS, () => {
-            if (this._tilingManager) {
-                this._tilingManager.tileWorkspaceWindows(workspace, null, monitor);
-            }
-            return GLib.SOURCE_REMOVE;
-        }, 'edgeTiling_bothSidesRetile');
-
-        newWorkspace.activate(global.get_current_time());
-        this._windowingManager.showWorkspaceSwitcher(newWorkspace, monitor);
+        const rect = { x: restoredX, y: restoredY, width: savedWidth, height: savedHeight };
+        // A window held by the pointer has to land under it at once; easing would drag it away.
+        if (this._animationsManager && !grabPosition)
+            this._animationsManager.animateWindow(window, rect);
+        else
+            MosaicConstraints.commitRegion(window, rect);
     }
 
     // The pairing applyTile performs, without the overflow check around it: a window returning
@@ -1102,20 +1082,27 @@ export const EdgeTilingManager = GObject.registerClass({
     _tryPairIntoOppositeHalf(mosaicWindow, tiledWindow, zone, workArea) {
         if (zone !== TileZone.LEFT_FULL && zone !== TileZone.RIGHT_FULL) return false;
 
-        const oppositeZone = (zone === TileZone.LEFT_FULL) ? TileZone.RIGHT_FULL : TileZone.LEFT_FULL;
-        const oppositeRect = this.getZoneRect(oppositeZone, workArea, mosaicWindow);
+        return this.tileOppositeHalf(mosaicWindow, ZONE_SIDE[zone], workArea, tiledWindow);
+    }
 
-        // A window that cannot fill the half (max-size capped) falls through to the miniature path.
-        if (!oppositeRect || !this.isEdgeTileable(mosaicWindow, oppositeRect)) return false;
+    canTileOppositeHalf(window, side, workArea) {
+        const zone = side === 'left' ? TileZone.RIGHT_FULL : TileZone.LEFT_FULL;
+        const rect = this.getZoneRect(zone, workArea, window);
+        // A window that cannot fill the half (fixed or max-size capped) can't take it.
+        return !!rect && this.isEdgeTileable(window, rect);
+    }
 
-        Logger.log(`Auto-tiling single window ${mosaicWindow.get_id()} to opposite zone ${oppositeZone}`);
+    tileOppositeHalf(mosaicWindow, side, workArea, tiledWindow) {
+        if (!this.canTileOppositeHalf(mosaicWindow, side, workArea)) return false;
+        const oppositeZone = side === 'left' ? TileZone.RIGHT_FULL : TileZone.LEFT_FULL;
 
-        // Reserve the zone and remove any miniature synchronously so the trigger's size-changed
-        // retile sees this window as tiled before applyTile positions it, with no race.
+        Logger.log(`Auto-tiling window ${mosaicWindow.get_id()} to opposite zone ${oppositeZone}`);
+
+        // Reserve the zone synchronously so the trigger's size-changed retile sees this window
+        // as tiled before applyTile positions it, with no race.
         this.saveWindowState(mosaicWindow);
         const oppState = this.getWindowState(mosaicWindow);
         if (oppState) oppState.zone = oppositeZone;
-        this._dropMiniature(mosaicWindow);
 
         this.applyTile(mosaicWindow, oppositeZone, workArea);
         this.registerAutoTileDependency(mosaicWindow, tiledWindow);
@@ -1137,13 +1124,14 @@ export const EdgeTilingManager = GObject.registerClass({
 
         if (mosaicWindows.length === 0) return;
 
+        // Both sides walled: a pass led by the tile that closed the wall turns what's left of the
+        // mosaic into transients. Nothing else retiles here, since the tile's own resize doesn't.
         if (occupiedSides.has('left') && occupiedSides.has('right')) {
-            this._evacuateMosaicToNewWorkspace(mosaicWindows, workspace, monitor);
+            this._scheduleRetile(workspace, monitor, tiledWindow);
             return;
         }
 
-        // Single edge tile: match the last window with the opposite half rather than miniaturizing
-        // it.
+        // Single edge tile: match the last window with the opposite half rather than evicting it.
         if (mosaicWindows.length === 1 &&
             this._tryPairIntoOppositeHalf(mosaicWindows[0], tiledWindow, zone, workArea)) {
             return;
@@ -1151,14 +1139,8 @@ export const EdgeTilingManager = GObject.registerClass({
 
         if (!this._tilingManager) return;
 
-        // Miniaturized windows report their original full size via get_frame_rect, so pass the
-        // miniature display size instead.
         const testTileInfo = this._tilingManager._tile(
             mosaicWindows.map((w, i) => {
-                if (WindowState.get(w, IS_MINIATURE)) {
-                    const ms = getMiniatureSize(w);
-                    if (ms) return { index: i, width: ms.width, height: ms.height };
-                }
                 const f = w.get_frame_rect();
                 return { index: i, width: f.width, height: f.height };
             }),
@@ -1168,14 +1150,19 @@ export const EdgeTilingManager = GObject.registerClass({
         Logger.log(`_handleMosaicOverflow: Checking ${mosaicWindows.length} windows in ${remainingSpace.width}x${remainingSpace.height}. Overflow: ${testTileInfo.overflow}`);
 
         if (testTileInfo.overflow) {
-            Logger.log(`Mosaic overflow - scheduling miniaturization for ${mosaicWindows.length} windows`);
-            this._timeoutRegistry.add(constants.REVERSE_RESIZE_PROTECTION_MS, () => {
-                if (this._tilingManager) {
-                    this._tilingManager.tileWorkspaceWindows(workspace, null, monitor);
-                }
-                return GLib.SOURCE_REMOVE;
-            }, 'edgeTiling_overflowRetile');
+            Logger.log(`Mosaic overflow - scheduling a retile for ${mosaicWindows.length} windows`);
+            this._scheduleRetile(workspace, monitor, null);
         }
+    }
+
+    // Waits out the tile's own resize settling; a reference that has gone or left leads nothing.
+    _scheduleRetile(workspace, monitor, reference) {
+        this._timeoutRegistry.add(constants.REVERSE_RESIZE_PROTECTION_MS, () => {
+            const stale = reference && (!isWindowAlive(reference) || reference.get_workspace() !== workspace);
+            if (this._tilingManager && !stale)
+                this._tilingManager.tileWorkspaceWindows(workspace, reference, monitor);
+            return GLib.SOURCE_REMOVE;
+        }, 'edgeTiling_retile');
     }
 
     setupResizeListener(window) {

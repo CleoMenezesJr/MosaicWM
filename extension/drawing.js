@@ -77,7 +77,7 @@ export const DrawingManager = GObject.registerClass({
     }
 
     // The single mosaic window fills the opposite half, so it receives its own preview rather than
-    // being drawn as a miniature. Callers pass the precomputed opposite zone rect.
+    // being shrunk into the mosaic preview. Callers pass the precomputed opposite zone rect.
     showCompanionTilePreview(rect) {
         if (!rect) return;
 

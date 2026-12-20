@@ -10,7 +10,6 @@ import { MosaicModel } from './mosaicModel.js';
 import { MosaicConstraints } from './mosaicConstraint.js';
 import { isWindowAlive } from './liveness.js';
 import * as WindowState from './windowState.js';
-import { IS_MINIATURE } from './windowState.js';
 
 export class MosaicRenderer {
     constructor(animations) {
@@ -43,7 +42,7 @@ export class MosaicRenderer {
     }
 
     // Exiting the overview freezes its slots ahead of 'hiding', and the shell never lets a window
-    // fall below its slot while leaving, so a window miniaturized in 'hiding' rides out full-size
+    // fall below its slot while leaving, so a window shrunk in 'hiding' rides out full-size
     // and snaps small on 'hidden'. Sliding each slot to the published one as the state runs 1 -> 0
     // starts from the frozen geometry and lands on the desktop.
     blendFrozenOverviewSlots() {
@@ -113,9 +112,6 @@ export class MosaicRenderer {
         let applied = 0;
         let deferred = 0;
         for (const member of members) {
-            // createMiniature drives the miniature through the actor's scale, so moving the frame
-            // here would compound atop it.
-            if (WindowState.get(member.window, IS_MINIATURE)) continue;
             const r = member.region;
             // An entrance claimed while the overview was up converges here: the closing flush
             // lands the frame; the one after the cut settles it or leaves it to the queued pass.

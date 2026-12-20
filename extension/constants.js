@@ -132,6 +132,14 @@ export const REQUESTED_SIZE_HISTORY = 4;
 // Fallback for when get_min_size() has no hint
 export const SMART_RESIZE_MIN_WINDOW_WIDTH = 100;
 export const SMART_RESIZE_MIN_WINDOW_HEIGHT = 100;
+// Smart resize stops at this share of the work area, or at the window's min if that is bigger. A
+// share of the screen gives the same rule on any monitor.
+export const SMART_RESIZE_FLOOR_FRACTION = 1 / 4;
+
+// The focused window can take this share of each other window's size (per side) to get closer to
+// its preferred.
+export const ALLOCATOR_FOCUS_STEAL_FRACTION = 0.15;
+export const FOCUS_GROW_DELAY_MS = 50;
 
 export const SLIDE_IN_OFFSET_PX = 100;
 // An unmapped entrant holds the reflow so its slide and the push it causes start together.
@@ -139,33 +147,33 @@ export const ENTRANT_HOLD_MS = 250;
 export const SLIDE_IN_FAILSAFE_MS = 1000;     // Re-check interval if a window's entrance never gets claimed
 export const QUEUE_PROCESS_DELAY_MS = 100;   // Delay between processing window opening queue items (Mutter settling)
 
-export const MINIATURE_TARGET_SIZE_PX = 256;  // Longest side of a miniaturized window
-export const MINIATURE_MAX_SCALE = 0.9;  // Scale above which a thumbnail is barely smaller than its window
 // With 2 the least recent window moves three times as fast along its axis as the most recent,
-// so it's the first to cross into a thumbnail.
+// so it's the first to reach its threshold.
 export const ALLOCATOR_MRU_RATE_SLOPE = 2;
-// Buffer zone between becoming a thumbnail and returning; without it a window parked at the
-// threshold toggles every few px of rounding.
-export const MINIATURE_RESTORE_HYSTERESIS_PX = 24;
 export const ALLOCATOR_RESIZE_THROTTLE_MS = 100;  // A live resize keeps the last allocation this long while it still fits
 // The size allocator bisects its scale; a few px of slack left on the table is imperceptible,
 // so this trades exact-pixel convergence for fewer _tile() probes.
 export const FIT_SCALE_SEARCH_TOLERANCE_PX = 8;
-// A restore at fitting-edge sizes leaves one or two arrangements, rarely the one that keeps
-// windows where they were; this much off every thumbnail opens enough of them up.
-export const RESTORE_THUMBNAIL_SHRINK_CAP_PX = 16;
-export const RESTORE_THUMBNAIL_SHRINK_STEP_PX = 4;
-// Below this much less movement, a shrink costs more than it buys: the thumbnails visibly lose
-// size for a layout that looks the same.
-export const RESTORE_SHRINK_MIN_GAIN_PX = 50;
-export const MINIATURE_ICON_SIZE_PX = 64;     // Same size the Overview uses, so the icon can hand off without resizing
-export const MINIATURE_ICON_FADE_START = 0.5;  // Point in the icon's flight where it starts fading in; a fraction since an interrupted restore shortens the flight
-export const MINIATURE_ICON_FADE_OUT_MS = 90;  // Window is growing back underneath, so the icon has to clear out fast
-export const MINIATURE_ANIM_MS = 250;
-export const MINIATURE_FOCUS_GUARD_MS = 500;  // Block hover restore right after miniaturizing, since the pointer is still resting there
-export const MINIATURE_HOVER_REST_MS = 300;  // How long the pointer must rest on a miniature before focus-follows-mouse restores it
-export const DND_MINIATURE_RESTORE_DELAY_MS = 400;  // Dwell time over a miniature before a DnD hover triggers restore
 
 // Compact the per-workspace swap history into a single canonical order op
 // once it grows past this many entries (keeps replay cost bounded)
 export const SWAP_OPS_COMPACT_THRESHOLD = 8;
+
+// Transient stash at the bottom screen edge
+export const STASH_VISIBLE_PX = 56;  // How much of a stashed window peeks above the edge
+export const STASH_SCALE = 0.45;
+export const STASH_TILT_DEG = -2;
+export const STASH_OVERLAP_PX = 24;  // Neighbours in the stash overlap by this much
+export const STASH_SIDE_MARGIN_PX = 24;
+// Experimental: minimizing a mosaic window parks it in the strip instead of hiding it.
+export const MINIMIZE_TO_STASH = true;
+export const STASH_ANIM_MS = 250;
+export const STASH_DRAG_THRESHOLD_PX = 8;  // Pointer travel before a press on the stash becomes a drag
+export const TRANSIENT_SWAP_DWELL_MS = 400;  // Hold over a member before a dragged transient offers to swap with it
+export const TRANSIENT_SWAP_STILL_PX = 8;  // Pointer travel that restarts the swap dwell
+export const TRANSIENT_COVER_HINT_DELAY_MS = 350;  // After the shell's open effect, before the cover hint starts
+export const TRANSIENT_COVER_HINT_STEP_MS = 200;  // Cover hint fade in; its fade out takes twice this
+export const TRANSIENT_COVER_HINT_HOLD_MS = 600;  // How long the cover hint stays at full strength
+export const TRANSIENT_COVER_FADE_OPACITY = 128;  // Lowest opacity of the fade hint
+export const TRANSIENT_COVER_FROST_OPACITY = 200;  // Lowest opacity of the frost hint; the blur does the rest
+export const TRANSIENT_COVER_FROST_RADIUS = 12;  // Peak blur radius of the frost hint

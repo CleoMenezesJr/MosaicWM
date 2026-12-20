@@ -41,5 +41,16 @@
       <summary>Swap window downward</summary>
       <description>Swap the active window with its lower neighbor (quarter tiles only)</description>
     </key>
+    <key name="transient-cover-hint" type="s">
+      <choices>
+        <choice value="none"/>
+        <choice value="outline"/>
+        <choice value="fade"/>
+        <choice value="frost"/>
+      </choices>
+      <default>'fade'</default>
+      <summary>Hint for a window that opens over the mosaic (experimental)</summary>
+      <description>How a window that doesn't fit and opens in front of the mosaic shows that the windows under it are still there: outline them, fade the new window, frost it, or nothing</description>
+    </key>
   </schema>
 </schemalist>

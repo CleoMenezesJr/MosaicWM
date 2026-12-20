@@ -5,7 +5,7 @@
 import GLib from 'gi://GLib';
 import Meta from 'gi://Meta';
 import * as Logger from './logger.js';
-import { afterWorkspaceSwitch, afterAnimations, beforeRedraw, monotonicNow } from './timing.js';
+import { afterWorkspaceSwitch, beforeRedraw, monotonicNow } from './timing.js';
 import * as WindowState from './windowState.js';
 import { moveWindowToWorkspace } from './workspaceMove.js';
 import * as constants from './constants.js';
@@ -251,23 +251,11 @@ export const ResizeHandler = GObject.registerClass({
     }
 
     _finishOverflowResize(window) {
-        Logger.log('Resize ended with overflow - moving window to new workspace');
+        Logger.log('Resize ended with overflow; latest arrivals leave the mosaic');
         this._resizeInOverflow = false;
-        const actor = window.get_compositor_private();
-        if (actor) actor.opacity = 255;
-
-        const oldWorkspace = window.get_workspace();
-        this.windowingManager.moveOversizedWindow(window).then(newWorkspace => {
-            if (newWorkspace) {
-                afterAnimations(this.animationsManager, () => {
-                    const monitor = window.get_monitor();
-                    if (monitor !== null) {
-                        this.tilingManager.tileWorkspaceWindows(oldWorkspace, null, monitor, false);
-                    }
-                }, this._timeoutRegistry);
-            }
-        });
         this._resizeOverflowWindow = null;
+        this.tilingManager.savePreferredSize(window);
+        this.tilingManager.retileWithAllocation(window.get_workspace(), window.get_monitor(), window, { keepOversized: true });
     }
 
     onSizeChange = (_, win, mode) => {
@@ -449,21 +437,6 @@ export const ResizeHandler = GObject.registerClass({
         if (!this.windowingManager.isRelated(window)) return true;
         // Windows pending in the evaluation queue haven't been processed yet, so ignore size changes
         if (WindowState.get(window, 'pendingInQueue') || WindowState.get(window, 'awaitingRestoredSize')) return true;
-        // A thumbnail's frame can still land a resize that was in flight when it shrank. Its new
-        // proportions no longer match the slot the layout reserved, so the mosaic lays out again
-        // or the desktop and the overview disagree on its size.
-        if (WindowState.get(window, WindowState.IS_MINIATURE)) {
-            const workspace = window.get_workspace();
-            if (this._ext.miniatureManager?.refitToFrame(window) && workspace) {
-                this._sizeChanged = true;
-                try {
-                    this.tilingManager.retileWithAllocation(workspace, window.get_monitor(), null, { keepOversized: true });
-                } finally {
-                    this._sizeChanged = false;
-                }
-            }
-            return true;
-        }
         if (rect.width <= constants.ANIMATION_DIFF_THRESHOLD || rect.height <= constants.ANIMATION_DIFF_THRESHOLD) return true;
 
         return false;
@@ -759,46 +732,37 @@ export const ResizeHandler = GObject.registerClass({
             .filter(w => !this.edgeTilingManager.isEdgeTiled(w) && !this.windowingManager.isExcluded(w));
         const isSolo = mosaicWindows.length <= 1;
 
-        // Block moves during smart resize to prevent expelling windows on revert.
-        const isSmartResizing = this.tilingManager._isSmartResizingBlocked;
         // Skip ghost detection right after smart resize to prevent false positives from unsettled rects.
         const hasUnsettledSmartResize = WindowState.get(window, 'targetSmartResizeSize') !== null;
 
-        if (!canFit && !this._resizeInOverflow && !isSolo && !isSmartResizing && !hasUnsettledSmartResize) {
-            this._enterResizeGhostMode(window, workspace, monitor);
+        if (!canFit && !this._resizeInOverflow && !isSolo && !hasUnsettledSmartResize) {
+            this._holdMosaicForResize(window);
             return;
         }
 
         this._recoverAndTileDuringResize(window, workspace, monitor, mosaicWindows, canFit);
     }
 
-    _enterResizeGhostMode(window, workspace, monitor) {
+    _holdMosaicForResize(window) {
         if (WindowState.get(window, 'waitingForGeometry') || !WindowState.get(window, 'geometryReady')) {
             return;
         }
 
+        // The others hold still until release decides who leaves; moving them now would reshuffle
+        // the mosaic on every tick the grab crosses the line.
         this._resizeInOverflow = true;
         this._resizeOverflowWindow = window;
-        const actor = window.get_compositor_private();
-        if (actor) actor.opacity = 128;
-        Logger.log(`Resize overflow detected for window ${window.get_id()} - enabling ghost mode`);
-        this.tilingManager.tileWorkspaceWindows(workspace, null, monitor, true, false);
+        Logger.log(`Resize overflow detected for window ${window.get_id()}; holding the mosaic until release`);
     }
 
     _recoverAndTileDuringResize(window, workspace, monitor, mosaicWindows, canFit) {
         if (canFit && this._resizeInOverflow) {
             this._resizeInOverflow = false;
             this._resizeOverflowWindow = null;
-            const actor = window.get_compositor_private();
-            if (actor) actor.opacity = 255;
             Logger.log(`Window ${window.get_id()} recovered from resize overflow`);
         }
 
-        const excludeWindow = this._resizeInOverflow ? window : null;
-        const excludeFromTiling = this._resizeInOverflow;
-        if (excludeFromTiling)
-            this.tilingManager.tileWorkspaceWindows(workspace, excludeWindow, monitor, true, excludeFromTiling);
-        else
+        if (!this._resizeInOverflow)
             this.tilingManager.retileWithAllocation(workspace, monitor, null, { keepOversized: true });
     }
 
@@ -854,13 +818,9 @@ export const ResizeHandler = GObject.registerClass({
     }
 
     // Reasons a settled-resize retile is a no-op: still in the reverse-resize grace window,
-    // a smart resize owns the geometry, a drag is already tiling, or an
-    // edge-tile exit is restoring full size into a tight mosaic (must miniaturize, not eject).
+    // a drag is already tiling, or an edge-tile exit is restoring full size into a tight mosaic.
     _settledResizeShouldSkip(window, now) {
         if (this._resizeGracePeriod && (now - this._resizeGracePeriod) < constants.REVERSE_RESIZE_PROTECTION_MS) {
-            return true;
-        }
-        if (this.tilingManager._isSmartResizingBlocked) {
             return true;
         }
         if (this.tilingManager.isDragging) {
@@ -909,14 +869,7 @@ export const ResizeHandler = GObject.registerClass({
             return true;
         }
 
-        this._resizeOverflowWindow = window;
-        const oldWorkspace = workspace;
-        this.windowingManager.moveOversizedWindow(window).then(newWorkspace => {
-            if (newWorkspace) {
-                this.tilingManager.tileWorkspaceWindows(oldWorkspace, null, monitor, false);
-            }
-        });
-        this._resizeOverflowWindow = null;
+        this.tilingManager.retileWithAllocation(workspace, monitor, window, { keepOversized: true });
         this._sizeChanged = false;
         return true;
     }

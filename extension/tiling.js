@@ -14,28 +14,18 @@ import * as WindowState from './windowState.js';
 import { ComputedLayouts, MosaicModel } from './mosaicModel.js';
 import { MosaicConstraints } from './mosaicConstraint.js';
 import { rectOf } from './mosaicTileGroup.js';
-import {
-    IS_MINIATURE,
-    MINIATURE_ANIM_KIND,
-    MINIATURE_SCALE,
-    MINIATURE_TARGET_POS,
-    ANIMATING_MINIATURE,
-    PENDING_MINIATURE,
-    PRE_MINIATURE_SIZE,
-} from './windowState.js';
-import { getMiniatureSize, applyMiniatureActorState, animateMiniatureToTarget } from './miniature.js';
 import { isWindowAlive, isWorkspaceAlive } from './liveness.js';
+import { pickEvictee, pickLeastRecent, pickOppositeTile, areaShrank } from './transientPolicy.js';
 import { frameMinSize, frameMaxSize } from './sizeHints.js';
 import { windowSizeBounds } from './sizeBounds.js';
-import { hasReliableSize, isFixedParticipant, isCappedParticipant, sizeAtLongestSide } from './sizeIntent.js';
+import { hasReliableSize, isFixedParticipant } from './sizeIntent.js';
 import { getSlowDownFactor, monotonicNow } from './timing.js';
-import { REFLOW_EASE } from './easing.js';
 
 const POSITION_STABILITY_WEIGHT = 40;
 // Tuning these two changes nothing on its own since they rank in tiers, never in one sum.
 const GROUP_STABILITY_WEIGHT = 150;
 // How much a hole in the middle counts against a layout whose window centers are close. The
-// measured miniature-between-two-columns scene flips at 0.25, so this keeps a margin over it.
+// measured small-window-between-two-columns scene flips at 0.25, so this keeps a margin over it.
 const HOLLOW_CENTER_WEIGHT = 0.3;
 
 function rectCenter(r) {
@@ -96,17 +86,17 @@ function packingArea(area) {
 }
 
 // Only what the allocation reads and the apply never writes back: frames and targets move as the
-// apply settles, and MRU moves on focus alone, so neither may force a fresh search. A thumbnail's
-// frame is the exception, since it never moves unless a late resize lands.
+// apply settles, and MRU moves on focus alone, so neither may force a fresh search.
 function allocationKey(participants, area) {
     const parts = participants.map(p => [
-        p.id, p.mode, p.fixed ? 1 : 0, p.capAtThreshold ? 1 : 0,
+        p.id, p.fixed ? 1 : 0,
         p.preferred.width, p.preferred.height, p.min.width, p.min.height, p.threshold.width, p.threshold.height,
         p.fixed ? `${p.current.width}x${p.current.height}` : '',
-        p.mode === 'thumbnail' ? `${p.aspectRef.width}x${p.aspectRef.height}` : '',
     ].join(','));
     return `${area.x},${area.y},${area.width},${area.height}|${parts.join(';')}`;
 }
+
+const NO_ALLOCATION_OPTS = Object.freeze({ overrideSize: null, favorFocused: false, sizesOnly: false });
 
 export const TilingManager = GObject.registerClass({
     GTypeName: 'MosaicTilingManager',
@@ -125,7 +115,7 @@ export const TilingManager = GObject.registerClass({
         // Mirrors isDragging for a live manual resize; resizeHandler owns the toggle.
         this.isResizing = false;
         this.dragRemainingSpace = null;
-        this._dragMiniaturizationAllowed = true;
+        this._dragAllocationAllowed = true;
         // During a drag the drag layouts are the single source of truth for geometry: the cursor
         // picks one and the drop pins it, so a tile that places windows on its own fights them.
         this._dragLayoutHint = null;
@@ -136,8 +126,6 @@ export const TilingManager = GObject.registerClass({
         this._windowingManager = null;
         this._extension = null;
 
-        this._isSmartResizingBlocked = false;
-
         // Composition (windows-per-row shape) a deliberate drag/keyboard action pinned
         // per workspace, so a non-default layout survives the next re-tile. WeakMap since
         // it is keyed by workspace GObjects that come and go (like _workspaceSwaps).
@@ -145,6 +133,11 @@ export const TilingManager = GObject.registerClass({
         this._activePinnedShape = null;
         this._activePinnedVertical = null;
         this._activePinnedWorkspace = null;
+
+        // Per workspace:monitor, the last settled tile area and, while a shrink of it is still being
+        // absorbed, the windows that shrink sent out.
+        this._tileAreas = new Map();
+        this._squeezes = new Map();
 
         // Layout cache to avoid redundant O(n!) permutation calculations
         this._lastLayoutHash = null;
@@ -174,11 +167,10 @@ export const TilingManager = GObject.registerClass({
         this._tileCallCount = 0;
         this._perfDepth = 0;
 
-        this._allocationCandidateSize = null;
+        this._allocationOpts = NO_ALLOCATION_OPTS;
         // One slot per workspace and monitor area; a single shared slot gets evicted by every other
         // monitor's pass and the next one re-searches with whatever MRU focus left behind.
         this._allocationMemos = new WeakMap();
-        this.isApplyingAllocation = false;
     }
 
     setEdgeTilingManager(manager) {
@@ -243,9 +235,6 @@ export const TilingManager = GObject.registerClass({
 
     // Effective size: pending async sizes → model region → frame rect → saved sizes → fallback
     getEffectiveWindowSize(window) {
-        const miniSize = getMiniatureSize(window);
-        if (miniSize) return miniSize;
-
         const smartSize = WindowState.get(window, 'targetSmartResizeSize');
         if (smartSize) {
             return { width: smartSize.width, height: smartSize.height };
@@ -316,10 +305,6 @@ export const TilingManager = GObject.registerClass({
         WindowState.set(window, 'targetSmartResizeSetAt', monotonicNow());
     }
 
-    getWindowMaximumSize(window) {
-        return frameMaxSize(window);
-    }
-
     createMask(window) {
         const id = window.id !== undefined ? window.id : (window.get_id ? window.get_id() : null);
         if (id !== null) {
@@ -346,11 +331,11 @@ export const TilingManager = GObject.registerClass({
     enableDragMode(remainingSpace = null) {
         this.isDragging = true;
         this.dragRemainingSpace = remainingSpace;
-        this._dragMiniaturizationAllowed = true;
+        this._dragAllocationAllowed = true;
     }
 
-    setDragMiniaturizationAllowed(allowed) {
-        this._dragMiniaturizationAllowed = allowed;
+    setDragAllocationAllowed(allowed) {
+        this._dragAllocationAllowed = allowed;
     }
 
     setGrabbedWindow(window) {
@@ -364,7 +349,7 @@ export const TilingManager = GObject.registerClass({
     disableDragMode() {
         this.isDragging = false;
         this.dragRemainingSpace = null;
-        this._dragMiniaturizationAllowed = true;
+        this._dragAllocationAllowed = true;
         this._dragLayoutHint = null;
         this.invalidateLayoutCache();
     }
@@ -541,23 +526,8 @@ export const TilingManager = GObject.registerClass({
             const window = meta_windows.find(w => w.get_id() === pos.id);
             if (!window) continue;
 
-            if (WindowState.get(window, IS_MINIATURE)) {
-                this._applyDragLayoutMiniature(window, pos);
-            } else {
-                this._applyDragLayoutWindow(window, pos);
-            }
+            this._applyDragLayoutWindow(window, pos);
         }
-    }
-
-    _applyDragLayoutMiniature(window, pos) {
-        const actor = window.get_compositor_private();
-        if (actor && !actor.is_destroyed()) {
-            const sc = WindowState.get(window, MINIATURE_SCALE) ?? 1;
-            animateMiniatureToTarget(actor, window, sc, pos.x, pos.y,
-                constants.ANIMATION_DURATION_MS, this._animationsManager);
-        }
-        // MosaicLayoutStrategy reads ComputedLayouts for the overview region, so keep it in sync.
-        ComputedLayouts.set(window, { x: pos.x, y: pos.y, width: pos.width, height: pos.height });
     }
 
     _applyDragLayoutWindow(window, pos) {
@@ -925,8 +895,8 @@ export const TilingManager = GObject.registerClass({
         };
     }
 
-    // A shallow level leaves bare screen beside it, which is a lone miniature parked between two
-    // full columns. Pairwise distance can't see it: the miniature sitting there keeps centers close.
+    // A shallow level leaves bare screen beside it, which is a lone small window parked between two
+    // full columns. Pairwise distance can't see it: the window sitting there keeps centers close.
     _hollowCenter(tileResult, workArea) {
         const levels = tileResult.levels;
         if (levels.length < 3) return 0;
@@ -1331,7 +1301,7 @@ export const TilingManager = GObject.registerClass({
     }
 
     // A window as wide as the work area leaves no room for a second column, yet the same set fits
-    // as rows. Overflow costs a miniaturization or a push to the next workspace, so it's worth a
+    // as rows. Overflow costs a window leaving the mosaic, so it's worth a
     // second pass in the other orientation before paying that.
     _tryOppositeOrientation(windows, work_area, spacing, tilingFn, useVerticalShelves, isSimulation, primary) {
         // A drag keeps its orientation; a probe that flips it reports a fit the drag never draws.
@@ -1372,7 +1342,7 @@ export const TilingManager = GObject.registerClass({
     }
 
     // The pin fixes the composition, not who sits in which cell. Taking the descriptor list as
-    // the order lets a window swap sides with its neighbor the moment it miniaturizes. Placed on
+    // the order lets a window swap sides with its neighbor the moment the members change. Placed on
     // the stored axis, not useVerticalShelves: see _orientationFor for why the fresh value can't
     // be trusted right after a pin's own "stable order" placement.
     _placePinnedShape(windows, work_area, spacing, useVerticalShelves, isSimulation) {
@@ -1383,7 +1353,7 @@ export const TilingManager = GObject.registerClass({
         if (literal.overflow) return literal;
 
         // Reranking cells right after a drop moves the window the drag just placed, so the order
-        // only opens up once a window miniaturizes or restores, which is what the ranking is there for.
+        // only opens up once a window leaves or rejoins, which is what the ranking is there for.
         if (this._pinnedRolesUnchanged || !this._ranksOrders(false, isSimulation)) {
             Logger.log(`_tile: ${windows.length} windows honoring pinned shape [${shape.join(',')}] (stable order)`);
             return literal;
@@ -1400,7 +1370,7 @@ export const TilingManager = GObject.registerClass({
 
     // A pinned composition or an in-flight drag hint wins over the auto-chosen grid, but only
     // for the real apply (not simulations) and only while it fits; an overflow falls through so
-    // overflow -> miniaturization still runs. Returns the forced layout, or null to continue.
+    // overflow -> eviction still runs. Returns the forced layout, or null to continue.
     _tryForcedShape(windows, work_area, spacing, useVerticalShelves, isSimulation, hash) {
         if (this._activePinnedShape && !isSimulation && !this.isDragging) {
             const pinned = this._tryPin(windows, work_area, spacing, useVerticalShelves, isSimulation, hash);
@@ -1464,7 +1434,7 @@ export const TilingManager = GObject.registerClass({
         return this._lastTileRanked && this._matchesLastWindowSet(windows);
     }
 
-    // Miniaturizing shrinks the tallest window, which is exactly what the heuristic reads, so
+    // Smart resize shrinks the tallest window, which is exactly what the heuristic reads, so
     // letting it speak on every pass flips rows into columns and back mid-cycle. Trusts the last
     // real orientation whenever the window set matches exactly, not gated on ranking like
     // _sameWindowSetAsLastPass: a pin's "stable order" placement never ranks by design, so that
@@ -1687,7 +1657,7 @@ export const TilingManager = GObject.registerClass({
     }
 
     // Never widening the column is the whole difference between this and a free 2D packer: the
-    // layout stays a shelf model while two miniatures share the vertical space one normal
+    // layout stays a shelf model while two small windows share the vertical space one large
     // window would have taken alone.
     _joinRow(col, w, spacing, maxHeight) {
         for (const row of col.rows) {
@@ -2359,18 +2329,15 @@ export const TilingManager = GObject.registerClass({
         // Nothing below can place a window without the manager, so let _drawTile do it.
         if (!this._animationsManager) return false;
 
-        // Windows this pass places but must not touch: pending miniatures (createMiniature owns
-        // their visual animation) and whatever is under the grab (the cursor owns its position).
-        // A first placement sibling still needs to know they're there to compute a slide-in
-        // direction against, so animateReTiling sees them without animating them.
+        // Whatever is under the grab is placed but not touched (the cursor owns its position). A
+        // first placement sibling still needs to know it's there to compute a slide-in direction
+        // against, so animateReTiling sees it without animating it.
         const ctx = {
             resizingWindowId: this._animationsManager.getResizingWindowId(),
-            pendingMiniIds: new Set((this._pendingMiniatureWindows ?? []).map(p => p.window.get_id())),
-            reshrinkMiniIds: new Set((this._pendingReshrinks ?? []).map(r => r.window.get_id())),
             regionsOut,
             bounds,
             windowLayouts: [],
-            miniLayouts: [],
+            heldLayouts: [],
             workspace,
             monitor,
         };
@@ -2383,7 +2350,7 @@ export const TilingManager = GObject.registerClass({
 
         this._syncGroupBounds(workspace, monitor, work_area);
 
-        this._animationsManager.animateReTiling(ctx.windowLayouts, draggedWindow, ctx.miniLayouts);
+        this._animationsManager.animateReTiling(ctx.windowLayouts, draggedWindow, ctx.heldLayouts);
         this._scheduleWorkspaceUnlock(workspace);
 
         return true;
@@ -2398,7 +2365,7 @@ export const TilingManager = GObject.registerClass({
 
         // The clamp upstream should make this unreachable; logging it is how we find out it
         // did not, instead of discovering it as a window half off the screen.
-        for (const violation of group?.partitionViolations(w => WindowState.get(w, IS_MINIATURE)) ?? []) {
+        for (const violation of group?.partitionViolations() ?? []) {
             const r = violation.region;
             Logger.error(`[GROUP] Window ${violation.windowId} escapes the work area: region=(${r.x},${r.y} ${r.width}x${r.height}) workArea=(${bounds.x},${bounds.y} ${bounds.width}x${bounds.height})`);
         }
@@ -2436,30 +2403,14 @@ export const TilingManager = GObject.registerClass({
         }
     }
 
-    // Sort one window into how this pass treats it: reshrink-pending/miniature (actor transform),
-    // grabbed/resizing (leave it to the cursor), pending-mini/grabbed (claim region, don't
-    // animate), or normal (animate).
+    // Sort one window into how this pass treats it: grabbed/resizing (leave it to the cursor) or
+    // normal (animate).
     _placeAnimatedWindow(window, windowDesc, tx, ty, orient, ctx) {
-        // The sibling path gets this clamp from Mutter itself, which never honours an out-of-area
-        // move_resize_frame. Miniatures ride on an actor transform, which Mutter does not police,
-        // so a packed column taller than the work area walks them off the bottom edge.
+        // A packed column taller than the work area would otherwise walk the last window off the
+        // bottom edge; Mutter refuses that move, so the model and the screen would disagree.
         ({ x: tx, y: ty } = clampToWorkArea(tx, ty, windowDesc.width, windowDesc.height, ctx.bounds));
 
         const region = { x: tx, y: ty, width: windowDesc.width, height: windowDesc.height };
-
-        if (ctx.reshrinkMiniIds.has(window.get_id())) {
-            // reshrinkMiniature owns scale and position here; easing at the stale scale would
-            // cover the neighbour for the whole ease.
-            this._recordRegion(window, region, ctx);
-            ctx.miniLayouts.push({ window, rect: region });
-            Logger.log(`[MINIATURE] reshrink-pending ${window.get_id()}: region=(${region.x},${region.y}) size=${region.width}x${region.height}`);
-            return;
-        }
-
-        if (WindowState.get(window, IS_MINIATURE)) {
-            this._animateMiniatureRegion(window, tx, ty, region, orient, ctx);
-            return;
-        }
 
         if (windowDesc.id === ctx.resizingWindowId) {
             // The user's own resize owns the size; only the position follows the layout.
@@ -2468,49 +2419,17 @@ export const TilingManager = GObject.registerClass({
             return;
         }
 
-        if (ctx.pendingMiniIds.has(window.get_id())) {
-            // Pending miniature: capture the region, but skip animateReTiling. createMiniature handles
-            // all visual animation; a concurrent move_resize_frame would shift the actor mid-animation.
-            this._recordRegion(window, region, ctx);
-            ctx.miniLayouts.push({ window, rect: region });
-            Logger.log(`[LAYOUT] ${orient} pending-mini ${window.get_id()}: region=(${region.x},${region.y}) size=${region.width}x${region.height}`);
-        } else if (window.get_id() === this._grabbedWindowId) {
+        if (window.get_id() === this._grabbedWindowId) {
             // Mutter's grab wins every frame, so a move_resize_frame here just yanks the window off
             // the cursor and snaps back. Claim the region; the drop lands in it.
             this._recordRegion(window, region, ctx);
-            ctx.miniLayouts.push({ window, rect: region });
+            ctx.heldLayouts.push({ window, rect: region });
             Logger.log(`[LAYOUT] ${orient} grabbed ${window.get_id()}: region=(${region.x},${region.y}) size=${region.width}x${region.height}`);
         } else {
             this._recordRegion(window, region, ctx);
             Logger.log(`[LAYOUT] ${orient} window ${window.get_id()}: target=(${tx},${ty}) size=${windowDesc.width}x${windowDesc.height}`);
             ctx.windowLayouts.push({ window, rect: region });
         }
-    }
-
-    // Do NOT move_frame for miniatures (Mutter may reject); drive by actor transform and keep
-    // MosaicModel in sync, since MosaicLayoutStrategy reads it for the overview region.
-    _animateMiniatureRegion(window, tx, ty, region, orient, ctx) {
-        const actor = window.get_compositor_private();
-        const sc = WindowState.get(window, MINIATURE_SCALE) ?? 1;
-        if (actor && !actor.is_destroyed()) {
-            // Siblings in this pass go through shouldAnimateWindow; the miniature follows the same
-            // gate, or it animates while the windows stand still. A create or restore in flight keeps
-            // its own ease, which resumes toward the stashed target.
-            const animKind = WindowState.get(window, MINIATURE_ANIM_KIND);
-            if (animKind === 'create' || animKind === 'restore' ||
-                this._animationsManager?.shouldAnimateWindow(window)) {
-                animateMiniatureToTarget(actor, window, sc, tx, ty, constants.ANIMATION_DURATION_MS,
-                    this._animationsManager, REFLOW_EASE);
-            } else {
-                this._animationsManager?.stopTranslationEase(window.get_id());
-                WindowState.remove(window, ANIMATING_MINIATURE);
-                WindowState.remove(window, MINIATURE_ANIM_KIND);
-                applyMiniatureActorState(actor, sc, tx, ty);
-                WindowState.set(window, MINIATURE_TARGET_POS, { x: tx, y: ty });
-            }
-        }
-        this._recordRegion(window, region, ctx);
-        Logger.log(`[MINIATURE] animateTile ${orient} ${window.get_id()}: target=(${tx},${ty}) scale=${sc.toFixed(4)} region=${region.width}x${region.height}`);
     }
 
     // ctx carries the workspace/monitor this tile pass is running for, so the model can be
@@ -2634,41 +2553,103 @@ export const TilingManager = GObject.registerClass({
         return { stop: true };
     }
 
-    // Newest goes, except a protected reference or the focused window. A drag or live resize
-    // is exempt for the same reason the reference rung is: the drop decides, not the pass.
-    // The ejected window leaves focus behind; the user was never watching it leave.
-    _ejectForSurvivingOverflow(overflow, meta_windows, workspace, monitor, referenceProtected = false, reference = null) {
+    // The latest arrival leaves, one per pass; leaving retiles, so the next pass takes the next
+    // one if it still doesn't fit. The reference of a keep-oversized pass is the window just
+    // resized, which is never the one to go. A drag or live resize waits for its release.
+    // A shrink of the mosaic's own area (an edge tile taking a side) opens a squeeze that lasts until
+    // a pass fits again. Drag and resize passes run on provisional areas, so they don't count.
+    _noteTileArea(workspace, monitor, tileArea, overflow, reference) {
+        if (this.isDragging || this.isResizing) return false;
+        const key = `${workspace.index()}:${monitor}`;
+        const shrank = areaShrank(this._tileAreas.get(key), tileArea);
+        this._tileAreas.set(key, { width: tileArea.width, height: tileArea.height });
+        if (!overflow) {
+            this._squeezes.delete(key);
+            return false;
+        }
+        if (shrank && !this._squeezes.has(key)) this._squeezes.set(key, new Set());
+        // A window opening into a full mosaic still goes by arrival order.
+        if (reference && this._isArrivalPending(reference)) return false;
+        return this._squeezes.has(key);
+    }
+
+    _ejectForSurvivingOverflow(overflow, meta_windows, workspace, monitor, referenceProtected, reference, squeezed) {
         if (!overflow || this.isDragging || this.isResizing) return false;
 
-        // A window mid-restore is the user's explicit pick; ejecting it undoes the restore
-        // they just asked for. The reference of a keep-oversized pass carries the same promise:
-        // the caller already fitted it, so overflow resolves by miniaturizing the others.
+        const members = meta_windows.filter(w => isWindowAlive(w) && !this._windowingManager.isExcluded(w));
         const protectedWindow = referenceProtected ? reference : null;
-        const focused = global.display.get_focus_window();
-        const candidates = meta_windows.filter(w =>
-            w !== protectedWindow &&
-            w !== focused &&
-            !this._windowingManager.isExcluded(w) &&
-            !WindowState.get(w, 'restoringFromMiniature'));
-        if (candidates.length <= 1) return false;
+        if (squeezed) return this._ejectForSqueeze(members, workspace, monitor, protectedWindow);
+        if (members.length <= 1) return false;
+        const victim = this._latestArrival(members, protectedWindow);
+        if (!victim) return false;
 
-        const newest = candidates.reduce((n, w) => {
-            const t1 = WindowState.get(w, 'addedTime') || 0;
-            const t2 = WindowState.get(n, 'addedTime') || 0;
-            return t1 > t2 ? w : n;
-        }, candidates[0]);
-
-        Logger.log(`Overflow survived miniaturization, ejecting newest window ${newest.get_id()}`);
-        this._windowingManager.moveOversizedWindow(newest, { switchFocus: false }).then((targetWorkspace) => {
-            this.invalidateLayoutCache();
-            this.tileWorkspaceWindows(workspace, null, monitor, true);
-            // The focus guard after miniaturizing blocks the arrival's own restore, so the
-            // destination has to be sized once it lands.
-            if (targetWorkspace)
-                this.retileWithAllocation(targetWorkspace, newest.get_monitor());
-        }).catch(e => Logger.error(`Overflow eject failed: ${e}`));
-
+        Logger.log(`[TRANSIENT] overflow: latest arrival ${victim.get_id()} leaves the mosaic`);
+        this._extension.transientManager.add(victim, { foreground: victim.has_focus() });
         return true;
+    }
+
+    _latestArrival(members, protectedWindow) {
+        const victimId = pickEvictee(members.map(w => ({
+            id: w.get_id(),
+            addedTime: WindowState.get(w, 'addedTime') || 0,
+            protected: w === protectedWindow,
+        })));
+        return members.find(w => w.get_id() === victimId) ?? null;
+    }
+
+    // The squeezed mosaic keeps its most recently used windows. Once it's down to one window or none,
+    // the most recent window able to fill the opposite half takes it instead, and the rest go out.
+    _ejectForSqueeze(members, workspace, monitor, protectedWindow) {
+        const key = `${workspace.index()}:${monitor}`;
+        const sentOut = this._squeezes.get(key);
+        const mru = this._windowingManager.getMRUOrder(workspace);
+        const transients = this._extension.transientManager;
+
+        if (members.length <= 2) {
+            if (this._handOppositeHalf(members, sentOut, workspace, monitor, mru)) return true;
+            // Nobody can take the other half, so a mosaic of one isn't kept either.
+            Logger.log('[TRANSIENT] mosaic squeezed to one window or none, none can fill a half: all leave');
+            for (const w of members) transients.add(w, { foreground: w.has_focus() });
+            this._squeezes.delete(key);
+            return true;
+        }
+
+        const victimId = pickLeastRecent(members.map(w => ({
+            id: w.get_id(), mruRank: mru.get(w.get_id()), protected: w === protectedWindow,
+        })));
+        const victim = members.find(w => w.get_id() === victimId);
+        if (!victim) return false;
+
+        Logger.log(`[TRANSIENT] mosaic area shrank: least recent ${victim.get_id()} leaves the mosaic`);
+        sentOut.add(victim);
+        transients.add(victim, { foreground: victim.has_focus() });
+        return true;
+    }
+
+    _handOppositeHalf(members, sentOut, workspace, monitor, mru) {
+        const edge = this._edgeTilingManager;
+        const tiles = edge?.getEdgeTiledWindows(workspace, monitor) ?? [];
+        const sides = new Set(tiles.map(t => ZONE_SIDE[t.zone]));
+        if (sides.size !== 1) return false;
+        const [side] = sides;
+        const workArea = workspace.get_work_area_for_monitor(monitor);
+        const transients = this._extension.transientManager;
+
+        const here = new Set(transients.transientsOf(workspace, monitor));
+        const candidates = [...members, ...[...sentOut].filter(w => here.has(w))];
+        const chosenId = pickOppositeTile(candidates.map(w => ({
+            id: w.get_id(), mruRank: mru.get(w.get_id()),
+            tileable: !this._windowingManager.isMaximizedOrFullscreen(w) && edge.canTileOppositeHalf(w, side, workArea),
+        })));
+        const chosen = candidates.find(w => w.get_id() === chosenId);
+        if (!chosen) return false;
+
+        Logger.log(`[TRANSIENT] mosaic squeezed to one window or none: ${chosen.get_id()} takes the opposite half`);
+        if (transients.isTransient(chosen)) transients.remove(chosen, { reason: 'edge' });
+        for (const w of members)
+            if (w !== chosen) transients.add(w, { foreground: false });
+        this._squeezes.delete(`${workspace.index()}:${monitor}`);
+        return edge.tileOppositeHalf(chosen, side, workArea, tiles.find(t => ZONE_SIDE[t.zone] === side).window);
     }
 
     _expelReferenceWindow(reference_meta_window, windows) {
@@ -2680,18 +2661,10 @@ export const TilingManager = GObject.registerClass({
                 break;
             }
         }
-        this._windowingManager.moveOversizedWindow(reference_meta_window).catch(e =>
-            Logger.error(`Overflow move failed for ref window: ${e}`));
+        this._extension.transientManager.add(reference_meta_window, { foreground: true });
     }
 
-    // A miniature never moves its frame; it's drawn scaled at its target, and that's where the
-    // user sees it.
     _visibleCenter(w) {
-        const tgt = WindowState.get(w, IS_MINIATURE) && WindowState.get(w, MINIATURE_TARGET_POS);
-        const pre = tgt && WindowState.get(w, PRE_MINIATURE_SIZE);
-        const sc = WindowState.get(w, MINIATURE_SCALE);
-        if (pre && sc)
-            return { cx: tgt.x + (pre.width * sc) / 2, cy: tgt.y + (pre.height * sc) / 2 };
         // Not the frame: with the overview open Mutter drops our moves, so each window reports
         // where it sat before the overview opened, and a new one reports where it appeared.
         const r = MosaicModel.geometryOf(w);
@@ -2704,8 +2677,6 @@ export const TilingManager = GObject.registerClass({
             this._positionSnapshot.set(w.get_id(), this._visibleCenter(w));
     }
 
-    // The restore path tiles with a null reference, so search these for the flagged window and
-    // pull it toward its old miniature region.
     _resolveRestoreAnchor(meta_windows) {
         this._restoreAnchor = null;
         for (const w of meta_windows) {
@@ -2717,8 +2688,8 @@ export const TilingManager = GObject.registerClass({
         }
     }
 
-    // Only a restore reads these during allocation (_shrinkForRestore); every other pass keeps
-    // allocating without a snapshot, as the fit probes of 6+ windows would scan another order.
+    // Only a rejoin reads these during allocation; every other pass keeps allocating without a
+    // snapshot, as the fit probes of 6+ windows would scan another order.
     _prepareRestoreAllocation(meta_windows) {
         this._resolveRestoreAnchor(meta_windows);
         if (this._restoreAnchor) this._snapshotPositions(meta_windows);
@@ -2752,13 +2723,10 @@ export const TilingManager = GObject.registerClass({
 
         this._activePinnedShape = pin.shape;
         this._activePinnedVertical = pin.vertical;
-        // A drop retiles three times and the suppression above only covers the first, so who was a
-        // thumbnail at pin time says how long the dropped order still stands. Not pixel sizes, since
+        // A drop retiles three times and the suppression above only covers the first, so the same
+        // members as at pin time say how long the dropped order still stands. Not pixel sizes, since
         // the allocator nudges those by a few px between passes.
-        const roles = windows.map(w => {
-            const thumb = WindowState.get(w.metaWindow, IS_MINIATURE) || WindowState.get(w.metaWindow, PENDING_MINIATURE);
-            return `${w.id}:${thumb ? 't' : 'w'}`;
-        }).sort().join();
+        const roles = windows.map(w => `${w.id}`).sort().join();
         pin.roles ??= roles;
         this._pinnedRolesUnchanged = pin.roles === roles;
     }
@@ -2831,8 +2799,7 @@ export const TilingManager = GObject.registerClass({
                 !this._windowingManager.isExcluded(window) &&
                 !this._windowingManager.isMaximizedOrFullscreen(window)) {
                 Logger.log(`Expelling non-edge-tiled window ${window.get_id()} (RefEdgeTiled=${isReferenceEdgeTiled}, IsRef=${isRef})`);
-                this._windowingManager.moveOversizedWindow(window).catch(e =>
-                    Logger.error(`Overflow expel failed for ${window.get_id()}: ${e}`));
+                this._extension.transientManager.add(window, { foreground: false });
             }
         }
 
@@ -2873,7 +2840,7 @@ export const TilingManager = GObject.registerClass({
         if (opened.done) return opened.result;
         _monitor = opened.monitor;
 
-        const ctx = this._buildTileContext(workspace, reference_meta_window, _monitor, excludeFromTiling);
+        const ctx = this._buildTileContext(workspace, reference_meta_window, _monitor, excludeFromTiling, dryRun);
         if (ctx.done) return ctx.result;
         const { meta_windows, windows, work_area, monitor, workspace_windows, edgeTiledWindows } = ctx;
 
@@ -2881,10 +2848,6 @@ export const TilingManager = GObject.registerClass({
         this._prepareRestoreAllocation(meta_windows);
         this._runAllocation(meta_windows, windows, tileArea, workspace, reference_meta_window, !dryRun);
 
-        this._preapplyPendingMiniSizes(windows);
-
-        // Computed regions from this pass, returned to the caller so it can find
-        // miniature positions without depending on the ComputedLayouts side-channel.
         const computedRegions = new Map();
 
         this._prepareTilePass(meta_windows, windows, workspace);
@@ -2907,11 +2870,10 @@ export const TilingManager = GObject.registerClass({
         this._rememberEdgePreview(workspace, tile_info);
         Logger.log(`Drawing tiles - isDragging: ${this.isDragging}, using tileArea: x=${tileArea.x}, y=${tileArea.y}`);
 
-        // Ejecting and miniaturizing above can both come back still overflowing, and the packer
-        // force-stacks into the work area rather than refusing, so drawing it piles windows up.
-        if (this._ejectForSurvivingOverflow(overflow, meta_windows, workspace, monitor, keep_oversized_windows, reference_meta_window)) {
-            // The miniaturization above still stands; finalize it here too, or the flagged
-            // window never gets its miniature and stays frozen out of every later pass.
+        // The packer force-stacks into the work area rather than refusing, so drawing an
+        // overflowing pass piles windows up; the eviction retiles once the window has left.
+        const squeezed = this._noteTileArea(workspace, monitor, tileArea, overflow, reference_meta_window);
+        if (this._ejectForSurvivingOverflow(overflow, meta_windows, workspace, monitor, keep_oversized_windows, reference_meta_window, squeezed)) {
             this._finalizeTilePass(overflow, meta_windows, computedRegions, tileArea, workspace, isRecursive);
             return { overflow: true, layout: null };
         }
@@ -2919,6 +2881,8 @@ export const TilingManager = GObject.registerClass({
         this._positionTiledWindows(workspace, monitor, tile_info, tileArea, meta_windows, reference_meta_window, computedRegions, work_area);
 
         this._publishToOverviewIfAvailable(workspace, monitor);
+
+        this._offerRejoin(workspace, monitor, overflow);
 
         return this._finalizeTilePass(overflow, meta_windows, computedRegions, tileArea, workspace, isRecursive);
     }
@@ -2948,7 +2912,7 @@ export const TilingManager = GObject.registerClass({
 
     // Working geometry for the pass: descriptors, work area, resolved monitor, edge-tiled regions.
     // Returns {done, result} to short-circuit, else the context locals.
-    _buildTileContext(workspace, reference_meta_window, _monitor, excludeFromTiling) {
+    _buildTileContext(workspace, reference_meta_window, _monitor, excludeFromTiling, dryRun = false) {
         if (this._windowingManager) {
             this._windowingManager.invalidateWindowsCache();
         }
@@ -2979,21 +2943,37 @@ export const TilingManager = GObject.registerClass({
             work_area = edgeResult.work_area;
         }
 
+        const rejoined = this._rejoinInstead(workspace, monitor, reference_meta_window, dryRun);
+        if (rejoined) {
+            this._unlockWorkspaceEarlyReturn(workspace);
+            return { done: true, result: rejoined };
+        }
         return { done: false, meta_windows, windows, work_area, monitor, workspace_windows, edgeTiledWindows };
     }
 
+    // Only a pass that settled with room to spare can have opened space; an overflowing one is
+    // about to evict, and taking a window back in then is the ping-pong.
+    // An arrival's own pass places it first; a transient that fits too comes in on the next one.
+    _rejoinInstead(workspace, monitor, reference, dryRun) {
+        if (dryRun || this.isDragging || this.isResizing) return null;
+        if (reference && WindowState.get(reference, 'pendingFirstPlacement')) return null;
+        return this._extension?.transientManager?.rejoinNow(workspace, monitor) ?? null;
+    }
+
+    _offerRejoin(workspace, monitor, overflow) {
+        if (overflow || this.isDragging || this.isResizing) return;
+        this._extension?.transientManager?.scheduleRejoin(workspace, monitor);
+    }
+
     _finalizeTilePass(overflow, meta_windows, computedRegions, tileArea, workspace, isRecursive) {
+        // The anchor only steers the pass that brings the window back.
         if (!isRecursive) {
-            this._createPendingMiniatures(meta_windows, computedRegions, tileArea);
-            this._applyPendingReshrinks(computedRegions, tileArea);
+            for (const w of meta_windows)
+                WindowState.remove(w, 'restoreAnchorCenter');
         }
 
         const result = { overflow, layout: this._cachedTileResult?.windows || null, computedRegions };
         this.emit('mosaic-changed', workspace);
-
-        if (!isRecursive)
-            this._pendingMiniatureWindows = [];
-
         return result;
     }
 
@@ -3033,35 +3013,6 @@ export const TilingManager = GObject.registerClass({
         return { overflow, layout: this._cachedTileResult?.windows || null };
     }
 
-    // Pre-apply mini sizes so the initial _tile sees the correct footprint.
-    _preapplyPendingMiniSizes(windows) {
-        if (!this._pendingMiniatureWindows) {
-            this._pendingMiniatureWindows = [];
-        }
-        for (const pm of this._pendingMiniatureWindows) {
-            this._preapplyPendingMiniSize(windows, pm.window, pm.miniSize);
-        }
-        // A queued reshrink repaints at whatever region this pass records, so pack the size it's
-        // heading to, not the one it still has.
-        if (this._pendingReshrinks?.length > 0) {
-            // A restore can consume the mini the plan was for; sizing a real window's descriptor
-            // from that dead plan would pack a full frame into a miniature slot.
-            this._pendingReshrinks = this._pendingReshrinks.filter(rs => WindowState.get(rs.window, IS_MINIATURE));
-            for (const rs of this._pendingReshrinks) {
-                this._preapplyPendingMiniSize(windows, rs.window, rs.miniSize);
-            }
-        }
-    }
-
-    _preapplyPendingMiniSize(windows, window, miniSize) {
-        if (!miniSize) return;
-        const desc = windows.find(d => d.id === window.get_id());
-        if (desc) {
-            desc.width = miniSize.width;
-            desc.height = miniSize.height;
-        }
-    }
-
     _recordGroupStability(tile_info) {
         if (!(tile_info?.levels?.length > 0)) return;
         this._lastTiledOrder = tile_info.levels.flatMap(l => l.windows).map(w => w.id);
@@ -3098,12 +3049,16 @@ export const TilingManager = GObject.registerClass({
     _positionTiledWindows(workspace, monitor, tile_info, tileArea, meta_windows, reference_meta_window, computedRegions, work_area) {
         let animationsHandledPositioning = false;
         if (!this.isDragging && tile_info && tile_info.levels && tile_info.levels.length > 0) {
+            // The reference is left alone because a grab may own it; a window coming back into the
+            // mosaic has no grab, and has to be seen travelling to its slot.
+            let heldWindow = reference_meta_window;
             if (reference_meta_window && WindowState.get(reference_meta_window, 'justReturnedFromExclusion')) {
                 Logger.log(`Allowing animation for returning excluded window ${reference_meta_window.get_id()}`);
                 WindowState.remove(reference_meta_window, 'justReturnedFromExclusion');
+                heldWindow = null;
             }
 
-            animationsHandledPositioning = this._animateTileLayout(workspace, monitor, tile_info, tileArea, meta_windows, reference_meta_window, computedRegions, work_area);
+            animationsHandledPositioning = this._animateTileLayout(workspace, monitor, tile_info, tileArea, meta_windows, heldWindow, computedRegions, work_area);
         }
 
         if (!animationsHandledPositioning) {
@@ -3115,60 +3070,6 @@ export const TilingManager = GObject.registerClass({
         } else {
             Logger.log('Animations handled positioning, skipping drawTile');
         }
-    }
-
-    _createPendingMiniatures(meta_windows, computedRegions, tileArea) {
-        // Consume any restore anchor so it can't bleed into a later retile.
-        for (const w of meta_windows) {
-            if (WindowState.get(w, 'restoreAnchorCenter'))
-                WindowState.remove(w, 'restoreAnchorCenter');
-        }
-
-        if (!(this._pendingMiniatureWindows?.length > 0) || !this._extension?.miniatureManager) return;
-        for (const { window: win, preSize, miniSize } of this._pendingMiniatureWindows) {
-            // Consumed either way; a flag left behind makes draw() skip the window for good and
-            // the allocator read it as a thumbnail after it's been restored.
-            WindowState.remove(win, PENDING_MINIATURE);
-            // Skip if already miniaturized, since an earlier tile call may have created it first.
-            if (WindowState.get(win, IS_MINIATURE)) continue;
-            this._createOnePendingMiniature(win, preSize, miniSize, computedRegions, tileArea);
-        }
-        // Every entry here is now either applied or superseded; nothing stays pending, or a
-        // later, independent pass that appends onto this
-        // same array would find a stale entry here and apply it ahead of its own fresh one.
-        this._pendingMiniatureWindows = [];
-    }
-
-    // Miniature scale is fitted to the region, so falling back to the whole work area would
-    // mini at full size.
-    _fallbackMiniRegion(win, miniSize, tileArea) {
-        const size = miniSize ?? sizeAtLongestSide(win.get_frame_rect(), constants.MINIATURE_TARGET_SIZE_PX);
-        return { x: tileArea.x, y: tileArea.y, width: size.width, height: size.height };
-    }
-
-    _createOnePendingMiniature(win, preSize, miniSize, computedRegions, tileArea) {
-        const region = computedRegions.get(win.get_id()) ?? this._fallbackMiniRegion(win, miniSize, tileArea);
-        Logger.log(`[MINIATURE] Creating ${win.get_id()} with stored preSize=${preSize?.width}x${preSize?.height}`);
-        if (computedRegions.get(win.get_id())) {
-            Logger.log(`[MINIATURE] Creating miniature for window ${win.get_id()} at region (${region.x},${region.y}) size (${region.width}x${region.height})`);
-        } else {
-            Logger.warn(`[MINIATURE] No computed region for window ${win.get_id()}, using a floor-size slot at the work area origin`);
-        }
-        this._extension.miniatureManager.createMiniature(win, region, preSize);
-        // MosaicLayoutStrategy reads ComputedLayouts for the overview region; the drag-reorder
-        // path already keeps this in sync (_applyDragLayoutMiniature), but a miniature born here,
-        // outside of a drag, needs the same so the overview doesn't fall back to the window's
-        // real (unshrunk) frame rect.
-        ComputedLayouts.set(win, region);
-    }
-
-    _applyPendingReshrinks(computedRegions, tileArea) {
-        if (!(this._pendingReshrinks?.length > 0) || !this._extension?.miniatureManager) return;
-        for (const { window: win, miniSize } of this._pendingReshrinks) {
-            const region = computedRegions.get(win.get_id()) ?? this._fallbackMiniRegion(win, miniSize, tileArea);
-            this._extension.miniatureManager.reshrinkMiniature(win, region);
-        }
-        this._pendingReshrinks = [];
     }
 
     // Guards that make a tile pass a no-op before any lock or work is taken.
@@ -3301,7 +3202,7 @@ export const TilingManager = GObject.registerClass({
     _resolveExistingDescriptorSizes(windows, workspaceWindows) {
         for (const w of windows) {
             const realWindow = workspaceWindows.find(win => win.get_id() === w.id);
-            if (!realWindow || WindowState.get(realWindow, IS_MINIATURE)) continue;
+            if (!realWindow) continue;
             const size = this._descriptorSizeForExisting(realWindow);
             w.width = size.width;
             w.height = size.height;
@@ -3502,47 +3403,29 @@ export const TilingManager = GObject.registerClass({
 
     _allocationParticipants(metaWindows, descriptors, tileArea, workspace, reference, resizingWindowId) {
         const mru = this._windowingManager.getMRUOrder(workspace);
-        const focusId = this._focusOwnerId(metaWindows);
         const byId = new Map(descriptors.map(d => [d.id, d]));
         const out = [];
         for (const w of metaWindows) {
             // get_frame_rect on a disposed MetaWindow segfaults libmutter.
             if (!isWindowAlive(w)) continue;
             const d = byId.get(w.get_id());
-            if (d) out.push(this._allocationParticipant(w, d, tileArea, reference, resizingWindowId, mru, focusId));
+            if (d) out.push(this._allocationParticipant(w, d, tileArea, reference, resizingWindowId, mru));
         }
         return out;
     }
 
-    // A thumbnail scales off the frame it had when it left the tiling; a window about to become
-    // one scales off the frame it has now, same reference createMiniature fits the region with.
-    _isRestoringInFlight(w) {
-        return WindowState.get(w, MINIATURE_ANIM_KIND) === 'restore' &&
-            !WindowState.get(w, 'restoringFromMiniature');
-    }
-
-    _allocationParticipant(w, d, tileArea, reference, resizingWindowId, mru, focusId) {
+    _allocationParticipant(w, d, tileArea, reference, resizingWindowId, mru) {
         const id = w.get_id();
-        const isThumb = !!(WindowState.get(w, IS_MINIATURE) || WindowState.get(w, PENDING_MINIATURE));
-        const ref = (isThumb && WindowState.get(w, PRE_MINIATURE_SIZE)) || w.get_frame_rect();
         const { natural, preferred, min, threshold } = this._windowSizeBounds(w, tileArea);
-        // A restore in flight keeps the size its restore pass chose. A later pass (a sibling
-        // closing) handing it another one rebases the actor mid-scale-up, which reads as a jump.
-        // The restore pass itself (restoringFromMiniature) is the one allowed to pick that size.
-        const restoring = this._isRestoringInFlight(w);
         return {
             id,
-            mode: isThumb ? 'thumbnail' : 'window',
-            fixed: restoring || (!isThumb && this._isFixedParticipant(w, reference, resizingWindowId)),
-            capAtThreshold: !isThumb && this._isCappedParticipant(w, reference, focusId),
+            fixed: this._isFixedParticipant(w, reference, resizingWindowId),
             mruRank: mru.get(id) ?? Number.MAX_SAFE_INTEGER,
-            current: restoring ? this.getEffectiveWindowSize(w) : { width: d.width, height: d.height },
+            current: { width: d.width, height: d.height },
             natural,
             preferred,
             min,
             threshold,
-            aspectRef: { width: ref.width, height: ref.height },
-            floor: sizeAtLongestSide(ref, constants.MINIATURE_TARGET_SIZE_PX),
         };
     }
 
@@ -3550,7 +3433,6 @@ export const TilingManager = GObject.registerClass({
         const saved = WindowState.get(w, 'preferredSize') || WindowState.get(w, 'openingSize') || this.getEffectiveWindowSize(w);
         return windowSizeBounds({
             min: this.getWindowMinimumSize(w),
-            max: this.getWindowMaximumSize(w),
             saved,
             workArea: tileArea,
             area: packingArea(tileArea),
@@ -3573,72 +3455,43 @@ export const TilingManager = GObject.registerClass({
         });
     }
 
-    // A pinned window can't shrink but can still become a thumbnail; its min already equals its
-    // preferred, so the allocator never asks it to shrink as a window.
+    // A pinned window's min already equals its preferred, so the allocator never asks it to shrink.
     _isSizePinned(w) {
         const min = frameMinSize(w);
         const max = frameMaxSize(w);
         return !!min && !!max && min.width >= max.width && min.height >= max.height;
     }
 
-    // The pass's own subject (arrival, re-include, sacred return, restore) and the focused window
-    // stay windows; the user just asked for one of them.
-    // A stage grab makes Mutter queue a newcomer's focus until the grab ends, so until then
-    // the window it will land on is the owner, for every pass and not just the arrival's.
-    _focusOwnerId(pool) {
-        const queued = pool.find(w => this._isArrivalPending(w) &&
-            WindowState.get(w, 'focusVerdict') === 'queued' && !w.has_focus());
-        return queued?.get_id() ?? global.display.get_focus_window()?.get_id() ?? null;
-    }
-
-    _isCappedParticipant(w, reference, focusId) {
-        // Mutter refused this newcomer focus, so the user didn't ask for it; not even as the
-        // pass's own subject does it get to push the window they are working in aside.
-        if (this._isArrivalPending(w) && WindowState.get(w, 'focusVerdict') === 'denied')
-            return false;
-        return isCappedParticipant({
-            id: w.get_id(),
-            referenceId: reference?.get_id() ?? null,
-            arrivalPending: this._isArrivalPending(w),
-            restoringFromMiniature: WindowState.get(w, 'restoringFromMiniature') === true,
-            focusedId: focusId,
-        });
-    }
-
     // A reference probed at a candidate size is placed at that size, so its own maximized
     // frame must not decide the probe.
     _holdsSacredWindow(metaWindows, reference) {
         return metaWindows.some(w =>
-            !(w === reference && this._allocationCandidateSize) &&
+            !(w === reference && this._allocationOpts.overrideSize) &&
             this._windowingManager.isMaximizedOrFullscreen(w));
     }
 
-    // postKey is the key the next pass will build once this result is applied (modes flipped),
-    // so the settle retile that follows every apply costs nothing.
     _memoizedAllocation(participants, tileArea, workspace = null, remember = true, holdArrangement = false) {
         const key = allocationKey(participants, tileArea);
         const slots = this._allocationSlots(workspace);
         const slot = `${tileArea.x},${tileArea.y}`;
         const memo = slots.get(slot);
-        // Restoring under a resize grab re-miniaturizes a tick later, so restores wait for release; an
-        // edge preview must show restores the drop keeps. The release pass carries resizingWindowId to hold
-        // animations off, so we check isResizing for the grab.
+        // The release pass carries resizingWindowId to hold animations off, so we check isResizing
+        // for the grab.
         const live = this.isResizing;
         const anyFits = sizes => !this._tile(sizes, tileArea, true).overflow;
         const heldFits = holdArrangement ? this._heldArrangementFits(participants, tileArea) : null;
-        if (this._canReuseAllocation(memo, key, live, participants, heldFits ?? anyFits)) return memo.result;
+        if (!this._allocationOpts.favorFocused && this._canReuseAllocation(memo, key, live, participants, heldFits ?? anyFits))
+            return memo.result;
 
         const allocate = fits => sizeAllocator.allocate({
             participants,
             fits,
             previousS: memo?.result.fits ? memo.result.s : null,
-            allowRestore: !live,
+            steal: this._allocationOpts.favorFocused ? constants.ALLOCATOR_FOCUS_STEAL_FRACTION : 0,
         });
-        const result = this._shrinkForRestore(this._pickAllocation(allocate, anyFits, heldFits, participants),
-            tileArea, workspace, remember);
-        const flipped = participants.map(p => ({ ...p, mode: result.entries.get(p.id)?.mode ?? p.mode }));
+        const result = this._chooseAllocation(allocate, anyFits, heldFits, participants);
         if (remember)
-            slots.set(slot, { key, postKey: allocationKey(flipped, tileArea), result, live, at: monotonicNow() });
+            slots.set(slot, { key, result, live, at: monotonicNow() });
         return result;
     }
 
@@ -3660,69 +3513,17 @@ export const TilingManager = GObject.registerClass({
         };
     }
 
-    // Each step runs the same search the pass will, so the layout picked here is the one drawn.
-    _shrinkForRestore(free, tileArea, workspace, remember) {
-        if (!remember || !this._shrinksForRestore(free, workspace)) return free;
-
-        const steps = this._shrinkSteps(free, packingArea(tileArea));
-        if (steps.length === 0) return free;
-
-        const least = Math.min(...steps.map(st => st.moved));
-        const unshrunk = steps[0].px === 0 ? steps[0] : null;
-        const pick = unshrunk && unshrunk.moved - least <= constants.RESTORE_SHRINK_MIN_GAIN_PX
-            ? unshrunk : steps.find(st => st.moved <= least + constants.FIT_SCALE_SEARCH_TOLERANCE_PX);
-        Logger.log(`[RESTORE SHRINK] ${this._restoreAnchor.id}: ${steps.map(st => `${st.px}px=${Math.round(st.moved)}`).join(' ')} -> ${pick.px}px`);
-        return pick.px === 0 ? free : { ...free, entries: pick.entries };
-    }
-
-    // A pin or a drag already decides the arrangement, and a refused restore has nothing to place.
-    // The pass right after a drop ranks without stability, so it wouldn't draw what this picked.
-    _shrinksForRestore(free, workspace) {
-        const anchorId = this._restoreAnchor?.id;
-        return anchorId !== undefined && free.fits && free.entries.size > 2 &&
-            free.entries.get(anchorId)?.mode === 'window' && !this.isDragging &&
-            !this._skipStabilityForNextTile && !this._pinnedComposition.has(workspace);
-    }
-
-    _shrinkSteps(free, area) {
-        const steps = [];
-        for (let px = 0; px <= constants.RESTORE_THUMBNAIL_SHRINK_CAP_PX; px += constants.RESTORE_THUMBNAIL_SHRINK_STEP_PX) {
-            const entries = this._shrunkThumbnails(free.entries, px);
-            const placed = this._rankedPlacement([...entries.values()]
-                .map(e => ({ id: e.id, width: e.size.width, height: e.size.height })), area);
-            const moved = placed.overflow ? null : this._meanDisplacement(placed);
-            if (moved !== null) steps.push({ px, entries, moved });
+    _chooseAllocation(allocate, anyFits, heldFits, participants) {
+        const held = this._allocationOpts.sizesOnly && heldFits ? allocate(heldFits) : null;
+        const result = held?.fits ? held : this._pickAllocation(allocate, anyFits, heldFits, participants);
+        if (result.grown) {
+            const { id, from, to } = result.grown;
+            Logger.log(`[ALLOCATOR] focused ${id} grows ${from.width}x${from.height} -> ${to.width}x${to.height} from the others`);
         }
-        return steps;
+        return result;
     }
 
-    _shrunkThumbnails(entries, px) {
-        const out = new Map();
-        for (const [id, e] of entries) {
-            if (px === 0 || e.mode !== 'thumbnail') {
-                out.set(id, e);
-                continue;
-            }
-            const long = Math.max(e.size.width, e.size.height);
-            const k = Math.max(1, long - px) / long;
-            out.set(id, { ...e, size: { width: Math.round(e.size.width * k), height: Math.round(e.size.height * k) } });
-        }
-        return out;
-    }
-
-    // What _tile would place for these sizes, minus the caches it writes.
-    _rankedPlacement(sizes, area) {
-        const vertical = this._orientationFor(sizes, area);
-        const fn = vertical ? this._verticalShelves : this._horizontalShelves;
-        const spacing = constants.WINDOW_SPACING;
-        const placed = this._chooseTileResult(sizes, area, spacing, fn, vertical, false);
-        return placed.overflow
-            ? this._tryOppositeOrientation(sizes, area, spacing, fn, vertical, false, placed)
-            : placed;
-    }
-
-    // Holding the arrangement is worth a thumbnail shrinking instead of a reorder, never a window
-    // turning into one, and never space freed up going unused.
+    // Holding the arrangement is never worth space freed up going unused.
     _pickAllocation(allocate, anyFits, heldFits, participants) {
         const free = allocate(anyFits);
         if (!heldFits) return free;
@@ -3732,15 +3533,13 @@ export const TilingManager = GObject.registerClass({
             const f = free.entries.get(p.id);
             const h = held.entries.get(p.id);
             if (!f || !h) return false;
-            if (f.mode === 'window' && h.mode === 'thumbnail') return true;
-            return f.mode === p.mode &&
-                Math.max(f.size.width - p.current.width, f.size.height - p.current.height) > tolerance;
+            return Math.max(f.size.width - p.current.width, f.size.height - p.current.height) > tolerance;
         });
         const winner = held.fits && !beatsHeld ? 'held' : 'free';
         Logger.log(`[ALLOC-PICK] winner=${winner} held.fits=${held.fits} beatsHeld=${beatsHeld} freeS=${free.s.toFixed(4)} heldS=${held.s.toFixed(4)} ${participants.map(p => {
             const f = free.entries.get(p.id);
             const h = held.entries.get(p.id);
-            const fmt = e => e ? `${e.mode[0]}${e.size.width}x${e.size.height}` : '-';
+            const fmt = e => e ? `${e.size.width}x${e.size.height}` : '-';
             return `${p.id}:cur=${p.current.width}x${p.current.height} free=${fmt(f)} held=${fmt(h)}`;
         }).join(' ')}`);
         return winner === 'held' ? held : free;
@@ -3759,7 +3558,7 @@ export const TilingManager = GObject.registerClass({
     _canReuseAllocation(memo, key, live, participants, fits) {
         // A grab's answer never restores, and the release pass often has the same key.
         if (!memo || (memo.live && !live)) return false;
-        if (memo.key === key || memo.postKey === key) return true;
+        if (memo.key === key) return true;
         return live && memo.result.fits &&
             monotonicNow() - memo.at < constants.ALLOCATOR_RESIZE_THROTTLE_MS &&
             this._allocationStillFits(memo.result, participants, fits);
@@ -3780,28 +3579,11 @@ export const TilingManager = GObject.registerClass({
     _applyAllocation(result, participants, metaWindows) {
         const byId = new Map(metaWindows.map(w => [w.get_id(), w]));
         const grown = [];
-        // A thumbnail this pass brings back fires miniature-restored synchronously; that handler
-        // must not start a second pass on top of this one.
-        this.isApplyingAllocation = true;
-        try {
-            for (const p of participants) {
-                const e = result.entries.get(p.id);
-                const w = byId.get(p.id);
-                if (p.fixed || !e || !w) continue;
-
-                if (p.mode === 'window' && e.mode === 'window') {
-                    if (this._applyAllocatedWindowSize(w, p, e.size)) grown.push(w);
-                } else if (p.mode === 'window') {
-                    this._applyAllocatedThumbnail(w, p, e.size);
-                } else if (e.mode === 'thumbnail') {
-                    this._applyAllocatedThumbnailSize(w, e.size);
-                } else {
-                    this._applyAllocatedRestore(w, p, e.size);
-                    grown.push(w);
-                }
-            }
-        } finally {
-            this.isApplyingAllocation = false;
+        for (const p of participants) {
+            const e = result.entries.get(p.id);
+            const w = byId.get(p.id);
+            if (p.fixed || !e || !w) continue;
+            if (this._applyAllocatedWindowSize(w, p, e.size)) grown.push(w);
         }
         this._scheduleGrowSettle(grown);
     }
@@ -3819,49 +3601,6 @@ export const TilingManager = GObject.registerClass({
         return false;
     }
 
-    _applyAllocatedThumbnail(w, p, size) {
-        const frame = w.get_frame_rect();
-        const d = {
-            window: w,
-            naturalSize: p.preferred,
-            pendingPreSize: { x: frame.x, y: frame.y, width: frame.width, height: frame.height },
-            current: size,
-        };
-        WindowState.remove(w, 'targetRestoredSize');
-        (this._pendingMiniatureWindows ??= []).push(this._applyPendingMiniature(w, d, size));
-    }
-
-    // Scale goes to WindowState now, since a pass before the queued ease must pack the new size,
-    // not the live one.
-    _applyAllocatedThumbnailSize(w, size) {
-        const committed = getMiniatureSize(w);
-        if (!committed || (Math.abs(size.width - committed.width) <= 2 && Math.abs(size.height - committed.height) <= 2)) return;
-        const preSize = WindowState.get(w, PRE_MINIATURE_SIZE);
-        WindowState.set(w, MINIATURE_SCALE, Math.max(size.width, size.height) / Math.max(preSize.width, preSize.height));
-        this._pendingReshrinks = (this._pendingReshrinks ?? []).filter(r => r.window !== w);
-        this._pendingReshrinks.push({ window: w, miniSize: size });
-    }
-
-    _applyAllocatedRestore(w, p, size) {
-        if (WindowState.get(w, IS_MINIATURE)) {
-            this._extension?.miniatureManager?.restoreMiniature(w, null, { activate: false });
-        } else {
-            WindowState.remove(w, PENDING_MINIATURE);
-            this._pendingMiniatureWindows = (this._pendingMiniatureWindows ?? []).filter(pm => pm.window !== w);
-        }
-        WindowState.set(w, 'targetRestoredSize', { width: size.width, height: size.height });
-        const shrunk = size.width < p.natural.width - 2 || size.height < p.natural.height - 2;
-        WindowState.set(w, 'isConstrainedByMosaic', shrunk);
-        if (!shrunk) {
-            WindowState.set(w, 'targetSmartResizeSize', null);
-            return;
-        }
-        this._setSmartResizeTarget(w, size);
-        // The frame is still the size it had as a thumbnail, so a client that won't go this small
-        // never fires size-changed; only the verification catches it.
-        this._extension?.resizeHandler?.armClampVerification(w, { width: size.width, height: size.height });
-    }
-
     // Same signals that make the layout itself drop the held shape: a restore gets to pick another,
     // and a pin or a drag already decides the arrangement on its own.
     _holdsArrangement(pool, workspace) {
@@ -3873,7 +3612,7 @@ export const TilingManager = GObject.registerClass({
     // canFitWindow does. An edge preview knows where the dragged window lands, so the rest can give
     // way now; any other drag leaves sizes alone until the drop.
     _runAllocation(metaWindows, descriptors, tileArea, workspace, reference, apply) {
-        if (this.isDragging && !(this.dragRemainingSpace && this._dragMiniaturizationAllowed)) return null;
+        if (this.isDragging && !(this.dragRemainingSpace && this._dragAllocationAllowed)) return null;
         const pool = this._allocationPool(metaWindows, descriptors, reference, apply);
         // A dry run that adds a candidate asks about a mosaic that doesn't exist yet; remembering it
         // would evict the answer for the one that does.
@@ -3889,7 +3628,7 @@ export const TilingManager = GObject.registerClass({
         Logger.log(`[ALLOCATOR] s=${result.s.toFixed(4)} fits=${result.fits} ${[...result.entries.values()]
             .map(e => {
                 const p = byId.get(e.id);
-                return `${e.id}:${e.mode[0]}${e.size.width}x${e.size.height}${p.fixed ? '(fixed)' : ''}` +
+                return `${e.id}:${e.size.width}x${e.size.height}${p.fixed ? '(fixed)' : ''}` +
                     `[min=${p.min.width}x${p.min.height} thr=${p.threshold.width}x${p.threshold.height}]`;
             }).join(' ')}`);
         if (!result.fits) return result;
@@ -3904,11 +3643,11 @@ export const TilingManager = GObject.registerClass({
         // A reference already here probed at a candidate size is a mosaic that doesn't exist
         // either; the fresh array keeps it out of the memo like an added candidate.
         if (metaWindows.some(w => w.get_id() === reference.get_id())) {
-            if (!this._allocationCandidateSize) return metaWindows;
-            this._placeCandidateDescriptor(reference, descriptors, this._allocationCandidateSize);
+            if (!this._allocationOpts.overrideSize) return metaWindows;
+            this._placeCandidateDescriptor(reference, descriptors, this._allocationOpts.overrideSize);
             return [...metaWindows];
         }
-        this._placeCandidateDescriptor(reference, descriptors, this._allocationCandidateSize);
+        this._placeCandidateDescriptor(reference, descriptors, this._allocationOpts.overrideSize);
         return [...metaWindows, reference];
     }
 
@@ -3927,30 +3666,18 @@ export const TilingManager = GObject.registerClass({
     }
 
     // overrideSize only matters to a dry run that places the reference as a candidate.
-    retileWithAllocation(workspace, monitor, reference = null, { dryRun = false, keepOversized = false, overrideSize = null } = {}) {
-        this._allocationCandidateSize = overrideSize;
+    // favorFocused: the focused window takes from the others first. The memo ignores MRU, so later
+    // passes on the same set keep that answer. sizesOnly keeps the arrangement on screen.
+    retileWithAllocation(workspace, monitor, reference = null, { dryRun = false, keepOversized = false, overrideSize = null, favorFocused = false, sizesOnly = false } = {}) {
+        // A pass can run fit probes of its own before it allocates; those must hand the outer
+        // pass its settings back, not clear them.
+        const outer = this._allocationOpts;
+        this._allocationOpts = { overrideSize, favorFocused, sizesOnly };
         try {
             return this.tileWorkspaceWindows(workspace, reference, monitor, keepOversized, false, dryRun);
         } finally {
-            this._allocationCandidateSize = null;
+            this._allocationOpts = outer;
         }
-    }
-
-    _applyPendingMiniature(w, d, sim) {
-        if (!WindowState.has(w, 'preferredSize'))
-            WindowState.set(w, 'preferredSize', { width: d.naturalSize.width, height: d.naturalSize.height });
-        WindowState.set(w, 'originalSize', { width: d.naturalSize.width, height: d.naturalSize.height });
-        WindowState.set(w, 'isConstrainedByMosaic', true);
-        // The frame never goes to the thumbnail size, so a leftover target or armed verification reads
-        // as a refusal and pins a fake minimum.
-        WindowState.set(w, 'targetSmartResizeSize', null);
-        this._extension?.resizeHandler?.disarmClampVerification(w);
-
-        const storedPreSize = d.pendingPreSize || d.current;
-        // Stamped only once the apply commits, since a flag left behind makes draw() skip the window forever.
-        WindowState.set(w, PENDING_MINIATURE, true);
-        Logger.log(`[MINIATURE] ${w.get_id()} stored in pendingWindows: preSize=${storedPreSize.width}x${storedPreSize.height}, SKIPPING move_resize_frame (will be miniaturized)`);
-        return { window: w, miniSize: { width: sim.width, height: sim.height }, preSize: storedPreSize };
     }
 
     // sim >= current means this window can sit at (or above) its preferred size. If the actual
@@ -3981,9 +3708,8 @@ export const TilingManager = GObject.registerClass({
         WindowState.remove(w, 'targetRestoredSize');
         this._setSmartResizeTarget(w, sim);
         this._animateResize(w, frame, sim.width, sim.height, true);
-        // A window genuinely constrained (not becoming a miniature, whose real frame is never
-        // meant to move) is the one case where the client might silently refuse the resize with
-        // no onSizeChanged ever firing to catch it; verify it actually landed.
+        // A genuinely constrained window is the one case where the client might silently refuse
+        // the resize with no onSizeChanged ever firing to catch it; verify it actually landed.
         this._extension?.resizeHandler?.armClampVerification(w, { width: sim.width, height: sim.height });
         Logger.log(`[SMART RESIZE] ${w.get_id()}: ${d.current.width}×${d.current.height} → ${sim.width}×${sim.height}`);
     }
@@ -4024,11 +3750,9 @@ export const TilingManager = GObject.registerClass({
     destroy() {
         this.destroyMasks();
         ComputedLayouts.clear();
-        this._isSmartResizingBlocked = false;
         this._lastTiledOrder = null;
         this._lastLayoutHash = null;
         this._cachedTileResult = null;
-        this._pendingMiniatureWindows = null;
         this._workspaceSwaps = null;
         this._pinnedComposition = null;
         this._allocationMemos = null;
@@ -4053,30 +3777,22 @@ class WindowDescriptor {
         this.y = frame.y;
         this.metaWindow = meta_window;
 
-        const miniSize = getMiniatureSize(meta_window);
-        this.isMiniature = !!miniSize;
-        if (miniSize) {
-            this.width  = miniSize.width;
-            this.height = miniSize.height;
-            Logger.log(`WindowDescriptor: Using miniatureSize ${this.width}x${this.height} for ${meta_window.get_id()}`);
-        } else {
-            // Use target dimensions if unmaximizing, as physical frame might still be maximized.
-            const targetSize = WindowState.get(meta_window, 'targetRestoredSize');
-            // Use smart resize target dims if move_resize_frame hasn't completed yet.
-            const smartResizeSize = WindowState.get(meta_window, 'targetSmartResizeSize');
+        // Use target dimensions if unmaximizing, as physical frame might still be maximized.
+        const targetSize = WindowState.get(meta_window, 'targetRestoredSize');
+        // Use smart resize target dims if move_resize_frame hasn't completed yet.
+        const smartResizeSize = WindowState.get(meta_window, 'targetSmartResizeSize');
 
-            if (targetSize) {
-                this.width = targetSize.width;
-                this.height = targetSize.height;
-                Logger.log(`WindowDescriptor: Using targetRestoredSize ${this.width}x${this.height} for ${meta_window.get_id()}`);
-            } else if (smartResizeSize) {
-                this.width = smartResizeSize.width;
-                this.height = smartResizeSize.height;
-                Logger.log(`WindowDescriptor: Using targetSmartResizeSize ${this.width}x${this.height} for ${meta_window.get_id()}`);
-            } else {
-                this.width = frame.width > 0 ? frame.width : 1;
-                this.height = frame.height > 0 ? frame.height : 1;
-            }
+        if (targetSize) {
+            this.width = targetSize.width;
+            this.height = targetSize.height;
+            Logger.log(`WindowDescriptor: Using targetRestoredSize ${this.width}x${this.height} for ${meta_window.get_id()}`);
+        } else if (smartResizeSize) {
+            this.width = smartResizeSize.width;
+            this.height = smartResizeSize.height;
+            Logger.log(`WindowDescriptor: Using targetSmartResizeSize ${this.width}x${this.height} for ${meta_window.get_id()}`);
+        } else {
+            this.width = frame.width > 0 ? frame.width : 1;
+            this.height = frame.height > 0 ? frame.height : 1;
         }
 
         this.id = meta_window.get_id();
@@ -4092,10 +3808,6 @@ class WindowDescriptor {
         // The layout cache was already updated in the caller.
         if (dryRun) return;
 
-        // This descriptor already carries the mini's size, so moving the frame to it would
-        // shrink the real window and createMiniature's scale would land on top of that.
-        if (WindowState.get(window, PENDING_MINIATURE)) return;
-
         if (isDragging) {
             this._drawDragging(window, x, y, masks, drawingManager);
         } else {
@@ -4108,20 +3820,7 @@ class WindowDescriptor {
             if (drawingManager) drawingManager.rect(x, y, this.width, this.height);
             return;
         }
-        // Miniatures use actor transforms, since move_resize_frame would shrink the frame and compound the scale.
-        if (WindowState.get(window, IS_MINIATURE)) {
-            this._animateMiniatureTo(window, x, y);
-            return;
-        }
         this._drawWindowDrag(window, x, y);
-    }
-
-    _animateMiniatureTo(window, x, y) {
-        const windowActor = window.get_compositor_private();
-        if (!windowActor || windowActor.is_destroyed()) return;
-
-        const sc = WindowState.get(window, MINIATURE_SCALE) ?? 1;
-        animateMiniatureToTarget(windowActor, window, sc, x, y, constants.ANIMATION_DURATION_MS, this.animationsManager);
     }
 
     _drawWindowDrag(window, x, y) {
@@ -4203,28 +3902,9 @@ class WindowDescriptor {
     }
 
     _drawResting(window, x, y) {
-        if (WindowState.get(window, IS_MINIATURE)) {
-            this._applyMiniatureResting(window, x, y);
-            return;
-        }
         WindowState.set(window, 'isConstrainedByMosaic', true);
         MosaicConstraints.commitRegion(window, { x, y, width: this.width, height: this.height });
         Logger.log(`[LAYOUT] draw ${window.get_id()}: target=(${x},${y}) size=${this.width}x${this.height}`);
-    }
-
-    // Do NOT move_frame for miniatures (Mutter may reject); drive them by actor transform.
-    _applyMiniatureResting(window, x, y) {
-        const windowActor = window.get_compositor_private();
-        if (!windowActor || windowActor.is_destroyed()) return;
-
-        const sc = WindowState.get(window, MINIATURE_SCALE) ?? 1;
-        // Mid-flight the running ease owns the actor, so only stash the new target; a settled
-        // miniature gets the transform applied now.
-        if (!WindowState.get(window, ANIMATING_MINIATURE)) {
-            applyMiniatureActorState(windowActor, sc, x, y);
-        }
-        WindowState.set(window, MINIATURE_TARGET_POS, { x, y });
-        Logger.log(`[MINIATURE] draw ${window.get_id()}: target=(${x},${y}) scale=${sc.toFixed(4)} size=${this.width}x${this.height}`);
     }
 }
 

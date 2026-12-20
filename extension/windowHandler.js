@@ -13,7 +13,6 @@ import * as Logger from './logger.js';
 import * as constants from './constants.js';
 import { TileZone } from './constants.js';
 import * as WindowState from './windowState.js';
-import { IS_MINIATURE } from './windowState.js';
 import { moveWindowToWorkspace, consumeExpectedMove } from './workspaceMove.js';
 import { ComputedLayouts, MosaicModel } from './mosaicModel.js';
 import { MosaicConstraints } from './mosaicConstraint.js';
@@ -41,9 +40,14 @@ export const WindowHandler = GObject.registerClass({
         this._windowTracker = Shell.WindowTracker.get_default();
         this._startupChangedId = this._windowTracker.connect('startup-sequence-changed',
             (tracker, sequence) => this._onStartupSequenceChanged(sequence));
+        this._focusGrowTimer = null;
+        this._focusGrowId = global.display.connect('notify::focus-window', () => this._scheduleFocusGrow());
     }
 
     destroy() {
+        global.display.disconnect(this._focusGrowId);
+        if (this._focusGrowTimer) this._timeoutRegistry.remove(this._focusGrowTimer);
+        this._focusGrowTimer = null;
         this._windowTracker.disconnect(this._startupChangedId);
         this._shiftLaunches.clear();
         for (const entry of this._evaluationQueue)
@@ -106,14 +110,31 @@ export const WindowHandler = GObject.registerClass({
     // reveal so the slide-in failsafe isn't their only path to visibility.
     revealPendingEntrance(window) {
         if (!WindowState.get(window, 'pendingFirstPlacement')) return;
-        WindowState.remove(window, 'pendingFirstPlacement');
-        WindowState.remove(window, 'entranceIntroduced');
-        this.animationsManager.cancelPendingEntrance(window);
+        this._releaseEntrance(window);
         const actor = isWindowAlive(window) ? window.get_compositor_private() : null;
         if (actor && !actor.is_destroyed()) {
             actor.remove_transition('opacity');
             actor.opacity = 255;
         }
+    }
+
+    _releaseEntrance(window) {
+        WindowState.remove(window, 'pendingFirstPlacement');
+        WindowState.remove(window, 'entranceIntroduced');
+        this.animationsManager.cancelPendingEntrance(window);
+    }
+
+    // Runs when the shell maps the window, before it picks the open effect. One that won't fit
+    // never gets the mosaic's entrance, so it opens the way the shell opens any window.
+    yieldEntranceIfTransient(window) {
+        if (!window || !WindowState.get(window, 'pendingFirstPlacement')) return false;
+        const workspace = window.get_workspace();
+        if (!workspace || !this._ext.isMosaicEnabledForWorkspace(workspace)) return false;
+        if (!this.tilingManager.retileWithAllocation(workspace, window.get_monitor(), window, { dryRun: true }).overflow)
+            return false;
+        Logger.log(`Window ${window.get_id()} opens as a transient; the shell plays its open effect`);
+        this._releaseEntrance(window);
+        return true;
     }
 
     // The overflow move parks a sacred arrival where no tile pass will touch it,
@@ -242,7 +263,12 @@ export const WindowHandler = GObject.registerClass({
 
         ids.push(window.connect('notify::above', (win) => this.handleExclusionStateChange(win)));
         ids.push(window.connect('notify::on-all-workspaces', (win) => this.handleExclusionStateChange(win)));
-        ids.push(window.connect('notify::minimized', (win) => this.handleExclusionStateChange(win)));
+        ids.push(window.connect('notify::minimized', (win) => {
+            // A minimized tile isn't on screen to hold its side; its partner takes the whole side.
+            if (win.minimized && this.edgeTilingManager.isEdgeTiled(win)) this.edgeTilingManager.removeTile(win);
+            if (this._ext.transientManager?.parkInsteadOfMinimize(win)) return;
+            this.handleExclusionStateChange(win);
+        }));
         ids.push(window.connect('notify::skip-taskbar', (win) => this.handleExclusionStateChange(win)));
         ids.push(window.connect('notify::window-type', (win) => this.handleExclusionStateChange(win)));
         ids.push(window.connect('notify::wm-class', (win) => this.handleExclusionStateChange(win)));
@@ -290,10 +316,7 @@ export const WindowHandler = GObject.registerClass({
 
     // These signals only fire once a change has landed, so the frame is what the window really
     // got, and taking it as the new intent is what keeps the model honest when a client refuses.
-    // Miniatures are skipped since their frame is unscaled and would overwrite what the scale
-    // is derived from.
     _learnFrame(win) {
-        if (WindowState.get(win, IS_MINIATURE)) return;
         const inFlight = MosaicConstraints.regionInFlight(win);
         if (inFlight) {
             MosaicModel.learn(win, { ...inFlight });
@@ -323,9 +346,7 @@ export const WindowHandler = GObject.registerClass({
         const tiling = this.tilingManager;
         if (Main.overview.visible || tiling.isDragging || tiling.isResizing || tiling.grabbedWindowId === win.get_id())
             return true;
-        if (WindowState.get(win, WindowState.MINIATURE_ANIM_KIND) !== undefined)
-            return true;
-        return [WindowState.PENDING_MINIATURE, 'isEnteringSacred', 'unmaximizing', 'sacredRestore'].some(flag => WindowState.get(win, flag));
+        return ['isEnteringSacred', 'unmaximizing', 'sacredRestore'].some(flag => WindowState.get(win, flag));
     }
 
     _outsideMosaicSlot(win) {
@@ -454,9 +475,8 @@ export const WindowHandler = GObject.registerClass({
                     return GLib.SOURCE_REMOVE;
                 }
                 if (this.tilingManager.retileWithAllocation(workspace, monitor, window, { dryRun: true }).overflow) {
-                    Logger.log('Re-include: does not fit even at floor sizes; moving to overflow');
-                    this.windowingManager.moveOversizedWindow(window).catch(e =>
-                        Logger.error(`Re-include overflow failed: ${e}`));
+                    Logger.log('Re-include: does not fit with everyone at threshold; becomes transient');
+                    this._ext.transientManager.add(window, { foreground: window.has_focus() });
                     return GLib.SOURCE_REMOVE;
                 }
                 WindowState.set(window, 'justReturnedFromExclusion', true);
@@ -532,6 +552,29 @@ export const WindowHandler = GObject.registerClass({
         return global.workspace_manager.get_active_workspace();
     }
 
+    // Only the window focus settles on grows; a hop through others on the way shouldn't resize them.
+    _scheduleFocusGrow() {
+        if (this._focusGrowTimer) this._timeoutRegistry.remove(this._focusGrowTimer);
+        const window = global.display.focus_window;
+        this._focusGrowTimer = window ? this._timeoutRegistry.add(constants.FOCUS_GROW_DELAY_MS, () => {
+            this._focusGrowTimer = null;
+            if (global.display.focus_window === window) this._growFocused(window);
+            return GLib.SOURCE_REMOVE;
+        }, 'windowHandler_focusGrow') : null;
+    }
+
+    _growFocused(window) {
+        const tiling = this._ext.tilingManager;
+        const workspace = window.get_workspace();
+        if (!isWindowAlive(window) || !workspace || !this._ext.isMosaicEnabledForWorkspace(workspace) ||
+            !WindowState.get(window, 'isConstrainedByMosaic') || this.windowingManager.isExcluded(window) ||
+            this.edgeTilingManager.isEdgeTiled(window) || tiling.isDragging || tiling.isResizing ||
+            Main.overview.visible)
+            return;
+        Logger.log(`[ALLOCATOR] focus on ${window.get_id()}: growing it from the others`);
+        tiling.retileWithAllocation(workspace, window.get_monitor(), null, { keepOversized: true, favorFocused: true, sizesOnly: true });
+    }
+
     _retileAfterWindowGone(removedWindow, workspace, monitor, options = {}) {
         this._ext.tilingManager.measureEvent('window-gone', () =>
             this._retileAfterWindowGoneInner(removedWindow, workspace, monitor, options));
@@ -549,7 +592,7 @@ export const WindowHandler = GObject.registerClass({
 
         // Resettling because a window just left, so bounce it like an entrance.
         this.animationsManager.setMembershipChangeBounce(true);
-        this._ext.tilingManager.retileWithAllocation(workspace, monitor, null, { keepOversized: true });
+        this._ext.tilingManager.retileWithAllocation(workspace, monitor, null, { keepOversized: true, favorFocused: true });
         this.animationsManager.setMembershipChangeBounce(false);
     }
 
@@ -568,10 +611,6 @@ export const WindowHandler = GObject.registerClass({
         Logger.log(`onWindowDestroyed: ${windowId}`);
 
         this.disconnectWindowSignals(window);
-
-        if (this._ext.miniatureManager && WindowState.get(window, IS_MINIATURE)) {
-            this._ext.miniatureManager.destroyMiniature(window);
-        }
 
         this.edgeTilingManager.clearWindowState(window);
 
@@ -865,8 +904,9 @@ export const WindowHandler = GObject.registerClass({
         return await this.tilingManager.measureEvent('open', () => {
             const fits = !this.tilingManager.retileWithAllocation(workspace, monitor, window, { dryRun: true, overrideSize: targetSize }).overflow;
             if (!fits) {
-                Logger.log('Window does not fit even with every sibling at its floor; applying Overflow logic');
-                return this.windowingManager.moveOversizedWindow(window);
+                Logger.log('Window does not fit with every sibling at its threshold; becomes transient');
+                this._ext.transientManager.add(window, { foreground: true, arriving: true });
+                return workspace;
             }
             this.tilingManager.retileWithAllocation(workspace, monitor);
             return workspace;
@@ -876,10 +916,6 @@ export const WindowHandler = GObject.registerClass({
     _ensureFitsBlocked(window, workspace) {
         if (this._ext && !this._ext.isMosaicEnabledForWorkspace(workspace)) {
             Logger.log('ensureWindowFits: Skipping - mosaic disabled for workspace');
-            return true;
-        }
-        if (WindowState.get(window, 'restoringFromMiniature')) {
-            Logger.log(`ensureWindowFits: Skipping - restoring from miniature for ${window.get_id()}`);
             return true;
         }
         return false;
@@ -1456,7 +1492,7 @@ export const WindowHandler = GObject.registerClass({
 
         // On destroy, both the 'unmanaged' handler and the workspace
         // 'window-removed' signal land here, so dedupe to keep the retile/restore
-        // pipeline (and miniature auto-restore) from running twice.
+        // pipeline from running twice.
         const now = monotonicNow();
         const lastHandled = WindowState.get(window, 'removalHandledAt');
         if (lastHandled && now - lastHandled < constants.SAFETY_TIMEOUT_BUFFER_MS) {
@@ -1478,6 +1514,10 @@ export const WindowHandler = GObject.registerClass({
             this._ext.tilingManager.clearPreferredSize(window);
         } else {
             Logger.log('_windowRemoved: Window still exists (DnD move); keeping preferred size');
+            // A tile moved to another workspace leaves its side here. A maximized one keeps its
+            // tile for the way back.
+            if (this.edgeTilingManager.isEdgeTiled(window) && !this.windowingManager.isMaximizedOrFullscreen(window))
+                this.edgeTilingManager.removeTile(window, null, null, workspace);
         }
 
         this._timeoutRegistry.add(constants.WINDOW_VALIDITY_CHECK_INTERVAL_MS, () => {
