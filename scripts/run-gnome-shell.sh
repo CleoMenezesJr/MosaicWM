@@ -176,4 +176,4 @@ else
 fi
 
 toolbox --container $TOOLBOX run \
-  env "${SHELL_ENV[@]}" dbus-run-session $GDB gnome-shell "${SHELL_ARGS[@]}"
+  env "${SHELL_ENV[@]}" dbus-run-session $GDB gnome-shell "${SHELL_ARGS[@]}" "$@"
