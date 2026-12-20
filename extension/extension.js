@@ -33,6 +33,7 @@ import { WindowHandler } from './windowHandler.js';
 import { DragHandler } from './dragHandler.js';
 import { ResizeHandler } from './resizeHandler.js';
 import { TransientManager } from './transient.js';
+import { followWindows } from './workspaceSwitch.js';
 import * as WindowState from './windowState.js';
 import { MosaicIndicator } from './quickSettings.js';
 
@@ -357,18 +358,10 @@ export default class WindowMosaicExtension extends Extension {
                 return extension._shrinkStashedSlots(this, getSlots.apply(this, args));
             };
         });
-        // Clutter.Clone paints its source without the source's own transform, so a stashed
-        // window (or one mid-ease) would slide past at full size and snap back when the switch ends.
         this._injectionManager.overrideMethod(WorkspaceAnimation.WorkspaceGroup.prototype, '_createWindows', originalMethod => {
             return function (...args) {
                 originalMethod.apply(this, args);
-                for (const { windowActor, clone } of this._windowRecords) {
-                    const [px, py] = windowActor.get_pivot_point();
-                    clone.set_pivot_point(px, py);
-                    clone.set_scale(windowActor.scale_x, windowActor.scale_y);
-                    clone.rotation_angle_z = windowActor.rotation_angle_z;
-                    clone.set_translation(windowActor.translation_x, windowActor.translation_y, 0);
-                }
+                followWindows(this);
             };
         });
         this._injectionManager.overrideMethod(Main.wm, '_shouldAnimateActor', originalMethod => {

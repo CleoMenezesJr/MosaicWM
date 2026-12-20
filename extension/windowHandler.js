@@ -91,8 +91,11 @@ export const WindowHandler = GObject.registerClass({
     // betting the tile pass eases it in. Whoever the tile pass won't touch (disabled
     // workspace, sacred, opening alone) can't take that bet: the failsafe a full
     // second later would be their only way back to visible.
+    // A sacred return is the window the user is looking at, mid unmaximize; it eases on from
+    // where it's drawn instead of sliding in like a newcomer.
     shouldSkipSlideIn(window) {
         return WindowState.get(window, 'movedByOverflow') || this._ext._overflowInProgress
+            || WindowState.get(window, 'expectedWorkspaceMove')?.reason === 'sacred-return'
             || !this._ext.isMosaicEnabledForWorkspace(window.get_workspace())
             || (this.windowingManager.isMaximizedOrFullscreen(window) && !this._canSettleMaximized(window))
             || this.windowingManager.isExcludedByPolicy(window)

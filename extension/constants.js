@@ -111,16 +111,15 @@ export const RESIZE_CLAMP_MAX_WAIT_MS = 3000; // A frame that hasn't moved at al
 export const RESIZE_CLAMP_SILENT_MAX_MS = 10000; // A client that hasn't drawn once in this long is hung, not slow
 export const PIN_OVERFLOW_GRACE_MS = 300; // Overflow must survive this long before a pinned shape is dropped for good
 export const ISRESIZING_FLAG_RESET_MS = 2;
-// Mutter may skip the size-changed confirmation on a fast maximize/unmaximize toggle, so force the
-// move after this long rather than leave the window stuck.
-export const SACRED_RESTORE_SAFETY_TIMEOUT_MS = 1500;
 // New windows emit both window-created and window-added, otherwise evaluating them twice. Skip a
 // re-enqueue if this window was just evaluated.
 export const DUPLICATE_EVALUATION_WINDOW_MS = 300;
 export const FOCUS_VERDICT_MAX_WAIT_MS = 400;
-// Delay this long after a maximize before isolating the window, so a quick maximize/unmaximize
-// toggle never begins the move.
-export const SACRED_ENTER_DEBOUNCE_MS = 200;
+// A maximize isolates on its size-changed; this is only for one whose confirmation never comes
+// (unchanged size, or the notify::fullscreen backup arriving after the resize already landed).
+export const SACRED_ENTER_CONFIRM_MAX_MS = 300;
+// A sacred return tiles on the unmaximize's size-changed; a client this slow to ack gets tiled anyway.
+export const SACRED_RETURN_CONFIRM_MAX_MS = 1500;
 
 export const ANIMATION_DIFF_THRESHOLD = 10;
 

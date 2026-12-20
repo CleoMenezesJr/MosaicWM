@@ -8,6 +8,7 @@ import Meta from 'gi://Meta';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as WorkspaceSwitcherPopup from 'resource:///org/gnome/shell/ui/workspaceSwitcherPopup.js';
 import { afterWorkspaceSwitch } from './timing.js';
+import { isSwitchAnimating } from './workspaceSwitch.js';
 
 import { TileZone, ZONE_SIDE, SIDE_ZONES } from './constants.js';
 import * as WindowState from './windowState.js';
@@ -266,15 +267,20 @@ export const WindowingManager = GObject.registerClass({
                     return GLib.SOURCE_REMOVE;
                 }
 
-                // Select focus after any pending workspace switch completes, avoiding conflicts
-                // with user-initiated navigation.
-                afterWorkspaceSwitch(() => {
+                // A switch already animating is the user navigating; follow only once it's done,
+                // and only if they stayed. Otherwise switch now, so the slide runs alongside
+                // the maximize instead of after it.
+                const followToTarget = () => {
                     const stillOnOrigin = global.workspace_manager.get_active_workspace() === previous_workspace;
                     if (stillOnOrigin && switchFocusRequested) {
                         target_workspace.activate(global.get_current_time());
                         this.showWorkspaceSwitcher(target_workspace, monitor);
                     }
-                }, this._timeoutRegistry);
+                };
+                if (isSwitchAnimating())
+                    afterWorkspaceSwitch(followToTarget, this._timeoutRegistry);
+                else
+                    followToTarget();
 
                 if (this._tilingManager) {
                     Logger.log('moveOversizedWindow: workspace switch done, retiling immediately and then waiting for animations');
