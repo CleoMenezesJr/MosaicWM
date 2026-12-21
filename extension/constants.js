@@ -134,7 +134,7 @@ export const SMART_RESIZE_MIN_WINDOW_WIDTH = 100;
 export const SMART_RESIZE_MIN_WINDOW_HEIGHT = 100;
 // Smart resize stops at this share of the work area, or at the window's min if that is bigger. A
 // share of the screen gives the same rule on any monitor.
-export const SMART_RESIZE_FLOOR_FRACTION = 1 / 4;
+export const SMART_RESIZE_FLOOR_FRACTION = 1 / 5;
 
 // The focused window can take this share of each other window's size (per side) to get closer to
 // its preferred.
