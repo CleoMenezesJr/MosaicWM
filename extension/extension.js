@@ -865,7 +865,14 @@ export default class WindowMosaicExtension extends Extension {
 
     _refuseMiniatureRestore(window, workspace, monitor) {
         Logger.log(`Restore refused for ${window.get_id()}: no room above its threshold`);
-        this.tilingManager.retileWithAllocation(workspace, monitor);
+        // Neither the hold on a restore in flight (at the size it's drawn, the thumbnail's) nor the
+        // focus cap may apply here, or the thumbnail size lands on the real frame.
+        WindowState.set(window, 'restoreRefused', true);
+        try {
+            this.tilingManager.retileWithAllocation(workspace, monitor);
+        } finally {
+            WindowState.remove(window, 'restoreRefused');
+        }
         this.animationsManager?.shakeRefusal(window.get_compositor_private());
     }
 

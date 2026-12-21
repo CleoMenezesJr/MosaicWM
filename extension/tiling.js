@@ -3657,7 +3657,7 @@ export const TilingManager = GObject.registerClass({
     // one scales off the frame it has now, same reference createMiniature fits the region with.
     _isRestoringInFlight(w) {
         return WindowState.get(w, MINIATURE_ANIM_KIND) === 'restore' &&
-            !WindowState.get(w, 'restoringFromMiniature');
+            !WindowState.get(w, 'restoringFromMiniature') && !WindowState.get(w, 'restoreRefused');
     }
 
     _allocationParticipant(w, d, tileArea, reference, resizingWindowId, mru, focusId) {
@@ -3738,6 +3738,9 @@ export const TilingManager = GObject.registerClass({
         // Mutter refused this newcomer focus, so the user didn't ask for it; not even as the
         // pass's own subject does it get to push the window they are working in aside.
         if (this._isArrivalPending(w) && WindowState.get(w, 'focusVerdict') === 'denied')
+            return false;
+        // Focused, but its restore didn't fit; it has to be free to go back to being a thumbnail.
+        if (WindowState.get(w, 'restoreRefused'))
             return false;
         return isCappedParticipant({
             id: w.get_id(),
