@@ -264,18 +264,16 @@ export const AnimationsManager = GObject.registerClass({
             pinFrameCorner(window, windowActor);
             windowActor.set_scale(initialScaleX, initialScaleY);
         }
-        // A window coming out of the transient strip is still tilted; nothing else here eases the
-        // angle, so it rides the move on its own transition.
-        if (currentRotation) {
-            windowActor.rotation_angle_z = currentRotation;
-            windowActor.ease({ rotation_angle_z: 0, duration: effectiveDuration, mode: animationMode });
-        }
+        // A window coming out of the transient strip is still tilted. The angle stays put until the
+        // move starts and then follows the move's own progress; a separate curve straightens it
+        // before or after the window lands.
+        if (currentRotation) windowActor.rotation_angle_z = currentRotation;
 
         // The slide start is now a real visual position; later passes in the same
         // burst measure it and re-aim from it instead of deriving a fresh offset.
         if (firstPlacement) WindowState.set(window, 'entranceIntroduced', true);
 
-        const easeParams = { initialTx, initialTy, effectiveDuration, animationMode, skipScale, firstPlacement, onComplete, targetRect, ease };
+        const easeParams = { initialTx, initialTy, effectiveDuration, animationMode, skipScale, firstPlacement, onComplete, targetRect, ease, fromRotation: currentRotation };
 
         // A reflow with an unmapped entrant parks every actor here instead of starting piecemeal;
         // the pass that starts the slide must start the push on the same frame.
@@ -421,7 +419,7 @@ export const AnimationsManager = GObject.registerClass({
     // Runs the actual translation/scale ease. Called either immediately from
     // animateWindow (actor already mapped) or later via runDeferredEntrance,
     // once windowHandler.js confirms the actor is mapped.
-    _runEntranceEase(window, windowActor, { initialTx, initialTy, effectiveDuration, animationMode, skipScale, firstPlacement, onComplete, targetRect, ease }) {
+    _runEntranceEase(window, windowActor, { initialTx, initialTy, effectiveDuration, animationMode, skipScale, firstPlacement, onComplete, targetRect, ease, fromRotation = 0 }) {
         // On the house curve the size rides the translation timeline, so both land together and
         // an ack mid-flight only changes which buffer gets stretched.
         const sharedSize = !skipScale && USE_HOUSE_CURVE;
@@ -455,7 +453,7 @@ export const AnimationsManager = GObject.registerClass({
 
         if (USE_HOUSE_CURVE) {
             this._easeTranslationWithBezier(window, windowActor, {
-                initialTx, initialTy, effectiveDuration, firstPlacement, onComplete, ease,
+                initialTx, initialTy, effectiveDuration, firstPlacement, onComplete, ease, fromRotation,
                 size: sharedSize ? this._visualSizeLeg(window, windowActor, targetRect) : null,
             });
             return;
@@ -464,6 +462,7 @@ export const AnimationsManager = GObject.registerClass({
         windowActor.ease({
             translation_x: 0,
             translation_y: 0,
+            ...(fromRotation ? { rotation_angle_z: 0 } : {}),
             duration: effectiveDuration,
             mode: animationMode,
             onStopped: (isFinished) => {
@@ -476,7 +475,7 @@ export const AnimationsManager = GObject.registerClass({
     // A Clutter ease only takes an enum curve, so a bezier drives translation from a timeline
     // instead. Everything after the curve (cleanup, redirect, completion) is the same
     // contract the Clutter path signs.
-    _easeTranslationWithBezier(window, windowActor, { initialTx, initialTy, effectiveDuration, firstPlacement, onComplete, ease, size = null }) {
+    _easeTranslationWithBezier(window, windowActor, { initialTx, initialTy, effectiveDuration, firstPlacement, onComplete, ease, fromRotation = 0, size = null }) {
         this.animateTranslation(window, windowActor, {
             fromTx: initialTx,
             fromTy: initialTy,
@@ -484,6 +483,7 @@ export const AnimationsManager = GObject.registerClass({
             toTy: 0,
             duration: effectiveDuration,
             ease,
+            fromRotation,
             size,
             onComplete: sizeStillOurs => {
                 if (sizeStillOurs) this._holdSlotUntilAck(window, windowActor, size.target, effectiveDuration);
@@ -517,7 +517,7 @@ export const AnimationsManager = GObject.registerClass({
     }
 
     // A takeover stop stays silent; whoever interrupted owns translation from then on.
-    animateTranslation(window, windowActor, { fromTx, fromTy, toTx, toTy, duration, onComplete, ease = null, size = null }) {
+    animateTranslation(window, windowActor, { fromTx, fromTy, toTx, toTy, duration, onComplete, ease = null, fromRotation = 0, size = null }) {
         const id = window.get_id();
         this._stopTranslationTimeline(id);
         // A clockless timeline never ticks; binding it to the actor picks up the stage view's clock.
@@ -537,6 +537,7 @@ export const AnimationsManager = GObject.registerClass({
                 fromTx + (toTx - fromTx) * eased,
                 fromTy + (toTy - fromTy) * eased,
                 0);
+            if (fromRotation) windowActor.rotation_angle_z = fromRotation * (1 - eased);
             if (sizeLeg) stretchTo(eased);
         });
         let sizeLeg = size;
