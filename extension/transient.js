@@ -409,7 +409,19 @@ export const TransientManager = GObject.registerClass({
             dragEnd: window => this._finishDwell(window),
         });
         this._dwell = null;
-        this._focusId = global.display.connect('notify::focus-window', () => this._onFocusChanged());
+        this._focusIdleId = 0;
+        // An X11 client handing focus to a popup goes through no focus first, in the same dispatch;
+        // read only where focus lands or that empty step stashes the window the popup belongs to.
+        this._focusId = global.display.connect('notify::focus-window', () => {
+            if (this._focusIdleId) return;
+            this._focusIdleId = this._ext._timeoutRegistry.addIdle(() => {
+                this._focusIdleId = 0;
+                // Override-redirect popups (menus, tooltips) aren't windows anyone switches to, and
+                // they carry no parent to tie them to the window that opened them.
+                if (!global.display.focus_window?.is_override_redirect()) this._onFocusChanged();
+                return GLib.SOURCE_REMOVE;
+            }, 'transientFocus');
+        });
         this._backgroundPressId = global.stage.connect('captured-event', (_s, event) => this._onBackgroundPress(event));
         this._rejoinQueued = new Map();
         this._noFit = new WeakMap();
@@ -827,12 +839,16 @@ export const TransientManager = GObject.registerClass({
         return root && root !== window ? root.get_id() : null;
     }
 
+    _disconnectFocus() {
+        if (this._focusId) global.display.disconnect(this._focusId);
+        this._focusId = 0;
+        if (this._focusIdleId) this._ext._timeoutRegistry?.remove(this._focusIdleId);
+        this._focusIdleId = 0;
+    }
+
     destroy() {
         this._coverHint.destroy();
-        if (this._focusId) {
-            global.display.disconnect(this._focusId);
-            this._focusId = 0;
-        }
+        this._disconnectFocus();
         global.stage.disconnect(this._backgroundPressId);
         for (const id of this._displayIds) global.display.disconnect(id);
         this._displayIds = [];
