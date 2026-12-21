@@ -6,6 +6,7 @@ import { Extension, InjectionManager } from 'resource:///org/gnome/shell/extensi
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import Meta from 'gi://Meta';
+import Graphene from 'gi://Graphene';
 import Shell from 'gi://Shell';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import { lerp } from 'resource:///org/gnome/shell/misc/util.js';
@@ -335,8 +336,15 @@ export default class WindowMosaicExtension extends Extension {
             get() {
                 const mw = this.metaWindow;
                 if (!extension._sizingOverviewLayout && mw && extension.transientManager?.isStashed(mw)) {
-                    const e = mw.get_compositor_private()?.get_transformed_extents();
-                    if (e) return { x: e.get_x(), y: e.get_y(), width: e.get_width(), height: e.get_height() };
+                    const actor = mw.get_compositor_private();
+                    // The frame as the strip draws it. The actor's extents would add the shadow and
+                    // the tilt's slack, so the exit would land the preview bigger than the window
+                    // that replaces it.
+                    if (actor) {
+                        const f = mw.get_frame_rect();
+                        const corner = actor.apply_transform_to_point(new Graphene.Point3D({ x: f.x - actor.x, y: f.y - actor.y, z: 0 }));
+                        return { x: corner.x, y: corner.y, width: f.width * actor.scale_x, height: f.height * actor.scale_y };
+                    }
                 }
                 return origBoundingBox.call(this);
             },
