@@ -8,6 +8,8 @@ import Meta from 'gi://Meta';
 import * as constants from './constants.js';
 import { TileZone, ZONE_SIDE, ZONE_HALF, ZONE_VERTICAL_PAIR, SIDE_ZONES } from './constants.js';
 import * as WindowState from './windowState.js';
+import { IS_MINIATURE, ANIMATING_MINIATURE, MINIATURE_ANIM_KIND } from './windowState.js';
+import { getMiniatureSize } from './miniature.js';
 import { MosaicModel } from './mosaicModel.js';
 import { MosaicConstraints } from './mosaicConstraint.js';
 import { frameMinSize, frameMaxSize } from './sizeHints.js';
@@ -29,6 +31,7 @@ export const EdgeTilingManager = GObject.registerClass({
         this._animationsManager = null;
         this._tilingManager = null;
         this._windowingManager = null;
+        this._miniatureManager = null;
         this._timeoutRegistry = null;
         this._lastRemoveTileAt = null;
     }
@@ -65,6 +68,7 @@ export const EdgeTilingManager = GObject.registerClass({
         this._animationsManager = null;
         this._tilingManager = null;
         this._windowingManager = null;
+        this._miniatureManager = null;
         this._timeoutRegistry = null;
     }
 
@@ -533,13 +537,22 @@ export const EdgeTilingManager = GObject.registerClass({
     }
 
     // Can this window fill a zone by resizing? A max-size cap below the zone forbids it, so it
-    // stays in the mosaic rather than a half-tile.
+    // stays in the mosaic (miniaturized) rather than a half-tile.
     isEdgeTileable(window, zoneRect) {
         if (!this._canResize(window)) return false;
         const max = zoneRect ? frameMaxSize(window) : null;
         if (max && (max.width < zoneRect.width || max.height < zoneRect.height))
             return false;
         return true;
+    }
+
+    // Edge tiling and miniaturization are exclusive. Keep the actor's transform as-is, since
+    // animateWindow eases from it; stale anim keys would make it skip the scale ease.
+    _dropMiniature(window) {
+        if (!this._miniatureManager || !WindowState.get(window, IS_MINIATURE)) return;
+        this._miniatureManager.destroyMiniature(window);
+        WindowState.remove(window, ANIMATING_MINIATURE);
+        WindowState.remove(window, MINIATURE_ANIM_KIND);
     }
 
     checkQuarterExpansion(workspace, monitor) {
@@ -622,6 +635,10 @@ export const EdgeTilingManager = GObject.registerClass({
 
     setWindowingManager(windowingManager) {
         this._windowingManager = windowingManager;
+    }
+
+    setMiniatureManager(miniatureManager) {
+        this._miniatureManager = miniatureManager;
     }
 
     _canResize(window, targetWidth, targetHeight, aboutToUnmaximize = false) {
@@ -735,6 +752,7 @@ export const EdgeTilingManager = GObject.registerClass({
     }
 
     _placeTile(window, zone, rect, skipOverflowCheck, split) {
+        this._dropMiniature(window);
         // The zone now sets this window's frame, so a leftover smart-resize target would only
         // make the clamp detector learn a false minimum against it.
         WindowState.remove(window, 'targetSmartResizeSize');
@@ -761,6 +779,13 @@ export const EdgeTilingManager = GObject.registerClass({
             return;
         }
 
+        // Nothing animates the leftover miniature transform away here, so remove it manually.
+        const actor = window.get_compositor_private();
+        if (actor) {
+            actor.remove_all_transitions();
+            actor.set_scale(1, 1);
+            actor.set_translation(0, 0, 0);
+        }
         MosaicConstraints.commitRegion(window, rect);
     }
 
@@ -1013,7 +1038,7 @@ export const EdgeTilingManager = GObject.registerClass({
 
     _restoreFrameAfterUntile(window, savedWidth, savedHeight, grabPosition) {
         // Bring back the pre-tiling size unchanged. Whether it still fits is the mosaic's call, and
-        // it shrinks or leaves accordingly; shrinking early here would lose the size for good.
+        // it shrinks, miniaturizes or leaves accordingly; shrinking early here would lose the size for good.
         let restoredX;
         let restoredY;
         if (grabPosition) {
@@ -1088,7 +1113,7 @@ export const EdgeTilingManager = GObject.registerClass({
     canTileOppositeHalf(window, side, workArea) {
         const zone = side === 'left' ? TileZone.RIGHT_FULL : TileZone.LEFT_FULL;
         const rect = this.getZoneRect(zone, workArea, window);
-        // A window that cannot fill the half (fixed or max-size capped) can't take it.
+        // A window that cannot fill the half (fixed or max-size capped) falls through to the miniature path.
         return !!rect && this.isEdgeTileable(window, rect);
     }
 
@@ -1098,11 +1123,12 @@ export const EdgeTilingManager = GObject.registerClass({
 
         Logger.log(`Auto-tiling window ${mosaicWindow.get_id()} to opposite zone ${oppositeZone}`);
 
-        // Reserve the zone synchronously so the trigger's size-changed retile sees this window
-        // as tiled before applyTile positions it, with no race.
+        // Reserve the zone and remove any miniature synchronously so the trigger's size-changed
+        // retile sees this window as tiled before applyTile positions it, with no race.
         this.saveWindowState(mosaicWindow);
         const oppState = this.getWindowState(mosaicWindow);
         if (oppState) oppState.zone = oppositeZone;
+        this._dropMiniature(mosaicWindow);
 
         this.applyTile(mosaicWindow, oppositeZone, workArea);
         this.registerAutoTileDependency(mosaicWindow, tiledWindow);
@@ -1131,7 +1157,7 @@ export const EdgeTilingManager = GObject.registerClass({
             return;
         }
 
-        // Single edge tile: match the last window with the opposite half rather than evicting it.
+        // Single edge tile: match the last window with the opposite half rather than miniaturizing it.
         if (mosaicWindows.length === 1 &&
             this._tryPairIntoOppositeHalf(mosaicWindows[0], tiledWindow, zone, workArea)) {
             return;
@@ -1139,8 +1165,14 @@ export const EdgeTilingManager = GObject.registerClass({
 
         if (!this._tilingManager) return;
 
+        // Miniaturized windows report their original full size via get_frame_rect, so pass the
+        // miniature display size instead.
         const testTileInfo = this._tilingManager._tile(
             mosaicWindows.map((w, i) => {
+                if (WindowState.get(w, IS_MINIATURE)) {
+                    const ms = getMiniatureSize(w);
+                    if (ms) return { index: i, width: ms.width, height: ms.height };
+                }
                 const f = w.get_frame_rect();
                 return { index: i, width: f.width, height: f.height };
             }),

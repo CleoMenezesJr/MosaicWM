@@ -425,7 +425,7 @@ export const WindowingManager = GObject.registerClass({
 
     // Some game engines (Unity's borderless "Fullscreen Window" mode) resize to the monitor's
     // resolution without setting the WM's real maximize/fullscreen state, so nothing flags them
-    // sacred and mosaic shrinks then evicts them like any oversized window. Detect the shape
+    // sacred and mosaic shrinks then miniaturizes them like any oversized window. Detect the shape
     // instead: no preferred size captured yet, and the frame already spans the whole physical
     // monitor, which normal placement (even maximized) never reaches. openingSize doesn't count,
     // since the sacred path sets it for these very windows.

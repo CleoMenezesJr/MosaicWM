@@ -534,6 +534,21 @@ export const ResizeHandler = GObject.registerClass({
         if (!this.windowingManager.isRelated(window)) return true;
         // Windows pending in the evaluation queue haven't been processed yet, so ignore size changes
         if (WindowState.get(window, 'pendingInQueue') || WindowState.get(window, 'awaitingRestoredSize')) return true;
+        // A thumbnail's frame can still land a resize that was in flight when it shrank. Its new
+        // proportions no longer match the slot the layout reserved, so the mosaic lays out again
+        // or the desktop and the overview disagree on its size.
+        if (WindowState.get(window, WindowState.IS_MINIATURE)) {
+            const workspace = window.get_workspace();
+            if (this._ext.miniatureManager?.refitToFrame(window) && workspace) {
+                this._sizeChanged = true;
+                try {
+                    this.tilingManager.retileWithAllocation(workspace, window.get_monitor(), null, { keepOversized: true });
+                } finally {
+                    this._sizeChanged = false;
+                }
+            }
+            return true;
+        }
         if (rect.width <= constants.ANIMATION_DIFF_THRESHOLD || rect.height <= constants.ANIMATION_DIFF_THRESHOLD) return true;
 
         return false;
@@ -810,10 +825,12 @@ export const ResizeHandler = GObject.registerClass({
             .filter(w => !this.edgeTilingManager.isEdgeTiled(w) && !this.windowingManager.isExcluded(w));
         const isSolo = mosaicWindows.length <= 1;
 
+        // Block moves during smart resize to prevent expelling windows on revert.
+        const isSmartResizing = this.tilingManager._isSmartResizingBlocked;
         // Skip ghost detection right after smart resize to prevent false positives from unsettled rects.
         const hasUnsettledSmartResize = WindowState.get(window, 'targetSmartResizeSize') !== null;
 
-        if (!canFit && !this._resizeInOverflow && !isSolo && !hasUnsettledSmartResize)
+        if (!canFit && !this._resizeInOverflow && !isSolo && !isSmartResizing && !hasUnsettledSmartResize)
             this._holdMosaicForResize(window);
         else
             this._recoverAndTileDuringResize(window, workspace, monitor, mosaicWindows, canFit);
@@ -903,9 +920,13 @@ export const ResizeHandler = GObject.registerClass({
     }
 
     // Reasons a settled-resize retile is a no-op: still in the reverse-resize grace window,
-    // a drag is already tiling, or an edge-tile exit is restoring full size into a tight mosaic.
+    // a smart resize owns the geometry, a drag is already tiling, or an
+    // edge-tile exit is restoring full size into a tight mosaic (must miniaturize, not eject).
     _settledResizeShouldSkip(window, now) {
         if (this._resizeGracePeriod && (now - this._resizeGracePeriod) < constants.REVERSE_RESIZE_PROTECTION_MS) {
+            return true;
+        }
+        if (this.tilingManager._isSmartResizingBlocked) {
             return true;
         }
         if (this.tilingManager.isDragging) {

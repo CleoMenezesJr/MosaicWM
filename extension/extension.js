@@ -3,6 +3,7 @@
 
 import * as Logger from './logger.js';
 import { Extension, InjectionManager } from 'resource:///org/gnome/shell/extensions/extension.js';
+import Clutter from 'gi://Clutter';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import Meta from 'gi://Meta';
@@ -10,9 +11,11 @@ import Graphene from 'gi://Graphene';
 import Shell from 'gi://Shell';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import { lerp } from 'resource:///org/gnome/shell/misc/util.js';
+import * as OverviewControls from 'resource:///org/gnome/shell/ui/overviewControls.js';
 import * as WorkspaceAnimation from 'resource:///org/gnome/shell/ui/workspaceAnimation.js';
 import * as Workspace from 'resource:///org/gnome/shell/ui/workspace.js';
 import * as WindowPreviewModule from 'resource:///org/gnome/shell/ui/windowPreview.js';
+import * as Screenshot from 'resource:///org/gnome/shell/ui/screenshot.js';
 
 import { WindowingManager } from './windowing.js';
 import * as constants from './constants.js';
@@ -29,13 +32,15 @@ import { AnimationsManager } from './animations.js';
 import { MosaicLayoutStrategy } from './overviewLayout.js';
 import { MosaicRenderer } from './mosaicRenderer.js';
 import { MosaicConstraints } from './mosaicConstraint.js';
-import { TimeoutRegistry, afterAnimations } from './timing.js';
+import { TimeoutRegistry, createDebounced, afterAnimations } from './timing.js';
 import { WindowHandler } from './windowHandler.js';
 import { DragHandler } from './dragHandler.js';
 import { ResizeHandler } from './resizeHandler.js';
+import { MiniatureManager } from './miniature.js';
 import { TransientManager } from './transient.js';
 import { followWindows } from './workspaceSwitch.js';
 import * as WindowState from './windowState.js';
+import { IS_MINIATURE, MINIATURE_SCALE, MINIATURE_TARGET_POS, MINIATURE_OVERLAY } from './windowState.js';
 import { MosaicIndicator } from './quickSettings.js';
 
 export default class WindowMosaicExtension extends Extension {
@@ -67,6 +72,19 @@ export default class WindowMosaicExtension extends Extension {
         this.windowHandler = null;
         this.dragHandler = null;
         this.resizeHandler = null;
+
+        this.miniatureManager    = null;
+        this._lastFocusedWindowId  = null;
+        this._focusWindowChangedId = 0;
+        this._miniatureRestoredId  = 0;
+
+        this._dnd = null;
+        this._dndEnterId = 0;
+        this._dndPositionId = 0;
+        this._dndLeaveId = 0;
+        this._dndActive = false;
+        this._dndScheduleRestore = null;
+        this._dndPendingWindowId = null;
 
         this._sessionModeUpdatedId = 0;
 
@@ -110,6 +128,8 @@ export default class WindowMosaicExtension extends Extension {
     disableWorkspaceMosaic(workspace) {
         if (!workspace) return;
 
+        if (this.miniatureManager)
+            this.miniatureManager.restoreWorkspaceMiniatures(workspace);
         this.transientManager?.releaseWorkspace(workspace);
 
         if (this.drawingManager) {
@@ -127,7 +147,7 @@ export default class WindowMosaicExtension extends Extension {
                 this.windowHandler.revealPendingEntrance(window);
         }
 
-        // 300 ms margin lets the 250 ms stash release animations finish first.
+        // 300 ms margin lets the 250 ms miniature-restore and stash release animations finish first.
         this._timeoutRegistry?.add(300, () => {
             if (!this.isMosaicEnabledForWorkspace(workspace))
                 this.tilingManager?.cascadeWorkspaceWindows(workspace);
@@ -295,6 +315,19 @@ export default class WindowMosaicExtension extends Extension {
         this.dragHandler = new DragHandler(this);
         this.resizeHandler = new ResizeHandler(this);
 
+        this.miniatureManager = new MiniatureManager();
+        this.miniatureManager.setTimeoutRegistry(this._timeoutRegistry);
+        this.miniatureManager.setAnimationsManager(this.animationsManager);
+        this.edgeTilingManager.setMiniatureManager(this.miniatureManager);
+        this._lastFocusedWindowId = null;
+
+        this._miniatureRestoredId = this.miniatureManager.connect('miniature-restored',
+            (_, window) => this._onMiniatureRestored(window));
+        this._focusWindowChangedId = global.display.connect('notify::focus-window',
+            () => this._onFocusWindowChanged());
+
+        this._setupDndMiniatureRestore();
+
         this.transientManager = new TransientManager(this);
 
         this._sessionModeUpdatedId = Main.sessionMode.connect('updated',
@@ -325,6 +358,9 @@ export default class WindowMosaicExtension extends Extension {
         // slot's size too, and there the frame stays, or the preview would be strip sized.
         // InjectionManager can't wrap a getter.
         //
+        // A miniature is drawn with set_scale at MINIATURE_TARGET_POS, which the frame rect doesn't
+        // know about either; from the frame it would pop back to full size during the transition.
+        //
         // TODO: upstream, Shell.WindowPreviewLayout could account for the source actor's
         // transform when computing the bounding box.
         const extension = this;
@@ -335,6 +371,14 @@ export default class WindowMosaicExtension extends Extension {
             configurable: true,
             get() {
                 const mw = this.metaWindow;
+                if (mw && WindowState.get(mw, IS_MINIATURE)) {
+                    const tgt = WindowState.get(mw, MINIATURE_TARGET_POS);
+                    const sc = WindowState.get(mw, MINIATURE_SCALE);
+                    if (tgt && sc) {
+                        const f = mw.get_frame_rect();
+                        return { x: tgt.x, y: tgt.y, width: f.width * sc, height: f.height * sc };
+                    }
+                }
                 if (!extension._sizingOverviewLayout && mw && extension.transientManager?.isStashed(mw)) {
                     const actor = mw.get_compositor_private();
                     // The frame as the strip draws it. The actor's extents would add the shadow and
@@ -348,6 +392,64 @@ export default class WindowMosaicExtension extends Extension {
                 }
                 return origBoundingBox.call(this);
             },
+        });
+
+        // Mirror ICON_SIZE and ICON_OVERLAP from gnome-shell's windowPreview.js: the
+        // icon rests with 30% of itself hanging below the preview's bottom edge.
+        const PREVIEW_ICON_SIZE = 64;
+        const PREVIEW_ICON_OVERLAP = 0.7;
+
+        // The shell already writes translation_y here to follow the preview's hover
+        // growth, so our lift has to add to it rather than replace it. A window
+        // restored from inside a static overview never re-runs _updateIconScale,
+        // so re-check the flag instead of trusting the stored lift.
+        this._injectionManager.overrideMethod(previewProto, '_adjustOverlayOffsets', originalMethod => {
+            return function (...args) {
+                originalMethod.apply(this, args);
+                if (this._mosaicIconLift && WindowState.get(this.metaWindow, IS_MINIATURE))
+                    this._icon.translation_y += this._mosaicIconLift;
+            };
+        });
+
+        // For a miniature the icon starts centered on the preview (right where the
+        // session icon was) and slides down to the native footer anchor. Driven by
+        // the adjustment, not an ease, so a half-open swipe leaves it halfway.
+        this._injectionManager.overrideMethod(previewProto, '_updateIconScale', originalMethod => {
+            return function (...args) {
+                const mw = this.metaWindow;
+                const { currentState, initialState, finalState } =
+                    this._overviewAdjustment.getStateTransitionParams();
+
+                const throughPicker = extension._overviewGoesThroughPicker(initialState, finalState);
+
+                if (!mw || !WindowState.get(mw, IS_MINIATURE) || !throughPicker || currentState > 1) {
+                    this._mosaicIconLift = 0;
+                    return originalMethod.apply(this, args);
+                }
+
+                const t = Math.max(0, Math.min(1, currentState));
+                const container = this.window_container;
+
+                // _init runs this before the actor is allocated or styled, so the live box
+                // is empty and the icon has no preferred height yet. boundingBox is the
+                // size state 0 starts from, and the icon is always ICON_SIZE tall.
+                const allocH = container.allocation.get_height() * container.scale_y;
+                const visualH = allocH > 0 ? allocH : this.boundingBox.height;
+                const [, preferredIconH] = allocH > 0 ? this._icon.get_preferred_height(-1) : [0, 0];
+                const iconH = preferredIconH || PREVIEW_ICON_SIZE;
+
+                this._mosaicIconLift = (1 - t) * (iconH * (PREVIEW_ICON_OVERLAP - 0.5) - visualH / 2);
+                this._icon.set({ scale_x: 1, scale_y: 1 });
+
+                // Offsetting an empty box lands NaN in the overlay's translation. The lift still
+                // has to land now, since the icon is already at scale 1 and the shell's next pass
+                // is a frame too late; the term that pass adds is zero at scale 1 anyway.
+                if (allocH > 0)
+                    this._adjustOverlayOffsets();
+                else
+                    this._icon.translation_y = this._mosaicIconLift;
+                return undefined;
+            };
         });
 
         const layoutProto = Workspace.WorkspaceLayout.prototype;
@@ -370,6 +472,8 @@ export default class WindowMosaicExtension extends Extension {
             return function (...args) {
                 originalMethod.apply(this, args);
                 followWindows(this);
+                for (const record of this._windowRecords)
+                    extension._cloneMiniatureIcon(this, record, this._monitor);
             };
         });
         this._injectionManager.overrideMethod(Main.wm, '_shouldAnimateActor', originalMethod => {
@@ -414,6 +518,26 @@ export default class WindowMosaicExtension extends Extension {
             });
         });
 
+        // The picker's window captures at the top of open() need miniatures at
+        // full size, but the frozen stage shot right after must see them scaled
+        // again; resuming inside screenshot_stage_to_content splits the two.
+        const screenshotProto = Screenshot.ScreenshotUI.prototype;
+        this._injectionManager.overrideMethod(screenshotProto, 'open', originalMethod => {
+            return function (...args) {
+                extension.miniatureManager?.pauseForScreenshot();
+                const result = originalMethod.apply(this, args);
+                // no-op normally; clears the pause when open() returned early
+                extension.miniatureManager?.resumeFromScreenshot();
+                return result;
+            };
+        });
+        this._injectionManager.overrideMethod(Shell.Screenshot.prototype, 'screenshot_stage_to_content', originalMethod => {
+            return function (...args) {
+                extension.miniatureManager?.resumeFromScreenshot();
+                return originalMethod.apply(this, args);
+            };
+        });
+
         this._wmEventIds.push(global.window_manager.connect('size-change', (wm, win, mode) => this.resizeHandler.onSizeChange(wm, win, mode)));
         this._wmEventIds.push(global.window_manager.connect('size-changed', (wm, win) => this.resizeHandler.onSizeChanged(wm, win)));
         this._displayEventIds.push(global.display.connect('window-created', (_, window) => this.windowHandler.onWindowCreated(window)));
@@ -422,13 +546,16 @@ export default class WindowMosaicExtension extends Extension {
         this._displayEventIds.push(global.display.connect('grab-op-end', (display, window, grabpo) => this.dragHandler._grabOpEndHandler(display, window, grabpo)));
         this._displayEventIds.push(global.display.connect('window-left-monitor', (_, monitor, window) => this.windowHandler.onWindowLeftMonitor(monitor, window)));
         this._displayEventIds.push(global.display.connect('window-entered-monitor', (_, monitor, window) => this.windowHandler.onWindowEnteredMonitor(monitor, window)));
+        this._displayEventIds.push(global.display.connect('restacked', () => this.miniatureManager?.syncOverlayStacking()));
         this._onOverviewShowingId = Main.overview.connect('showing', () => {
             this.animationsManager.setOverviewActive(true);
+            this.miniatureManager?.setOverviewActive(true);
         });
         // Mutter already accepts move_resize_frame here, so real windows are in place
         // before the closing animation finishes and nothing flashes untiled.
         this._onOverviewHidingId = Main.overview.connect('hiding', () => {
-            // Before the flush, since a deferred pass's group regions aren't written until it runs.
+            // Before the flush, since a restored window's group region is still its miniature size
+            // until its pass runs.
             this._runPendingOverviewHiddenCallbacks();
             this.mosaicRenderer?.blendFrozenOverviewSlots();
             Logger.log('[FLUSH] triggered by hiding');
@@ -436,7 +563,8 @@ export default class WindowMosaicExtension extends Extension {
         });
         this._onOverviewHiddenId = Main.overview.connect('hidden', () => {
             this.animationsManager.setOverviewActive(false);
-            // Overview stays visible through the exit, so a pass that lands during it is still queued.
+            this.miniatureManager?.setOverviewActive(false);
+            // Overview stays visible through the exit, so a restore that lands during it is still queued.
             this._runPendingOverviewHiddenCallbacks();
             // A slot can get recomputed between 'hiding' and 'hidden'; this catches that window's final value.
             Logger.log('[FLUSH] triggered by hidden');
@@ -482,6 +610,24 @@ export default class WindowMosaicExtension extends Extension {
         }, 'startupTile');
     }
 
+    _setupDndMiniatureRestore() {
+        this._dnd = global.backend?.get_dnd() ?? null;
+        if (!this._dnd) return;
+
+        this._dndScheduleRestore = createDebounced(
+            (window) => {
+                this._dndPendingWindowId = null;
+                if (isWindowAlive(window) && WindowState.get(window, WindowState.IS_MINIATURE))
+                    this.miniatureManager?.restoreMiniature(window, null);
+            },
+            constants.DND_MINIATURE_RESTORE_DELAY_MS,
+            this._timeoutRegistry
+        );
+        this._dndEnterId = this._dnd.connect('dnd-enter', this._onDndEnter.bind(this));
+        this._dndPositionId = this._dnd.connect('dnd-position-change', this._onDndPositionChange.bind(this));
+        this._dndLeaveId = this._dnd.connect('dnd-leave', this._onDndLeave.bind(this));
+    }
+
     // Take only our combo off GNOME's list. Clearing the key would take its other bindings
     // with it, and unmaximize also carries Alt+F5.
     _releaseBinding(settings, key, combo) {
@@ -518,6 +664,33 @@ export default class WindowMosaicExtension extends Extension {
         const wmKeybindings = new Gio.Settings({ schema_id: 'org.gnome.desktop.wm.keybindings' });
         this._releaseBinding(wmKeybindings, 'maximize', '<Super>Up');
         this._releaseBinding(wmKeybindings, 'unmaximize', '<Super>Down');
+    }
+
+    // A straight run to the app grid is one transition from 0 to 2, so currentState alone
+    // would sweep through the picker and flash an icon the shell keeps hidden. At rest the
+    // two endpoints collapse onto the current state, and _init lands there, so it gets placed.
+    _overviewGoesThroughPicker(initialState, finalState) {
+        const { ControlsState } = OverviewControls;
+        return initialState === finalState ||
+            initialState === ControlsState.WINDOW_PICKER ||
+            finalState === ControlsState.WINDOW_PICKER;
+    }
+
+    // _createClone only ever sees the window actor, and the icon overlay is its sibling, so the
+    // icon would vanish for the whole slide. The overlay already sits at frame scale, hence no set_scale.
+    _cloneMiniatureIcon(wsGroup, record, monitor) {
+        const metaWindow = record.windowActor.meta_window;
+        if (!WindowState.get(metaWindow, IS_MINIATURE)) return;
+        const tgt = WindowState.get(metaWindow, MINIATURE_TARGET_POS);
+        const overlay = WindowState.get(metaWindow, MINIATURE_OVERLAY);
+        if (!overlay || !tgt) return;
+        const iconClone = new Clutter.Clone({
+            source: overlay,
+            x: tgt.x - monitor.x,
+            y: tgt.y - monitor.y,
+        });
+        overlay.connectObject('destroy', () => iconClone.destroy(), iconClone);
+        wsGroup.add_child(iconClone);
     }
 
     // The screenshot picker reuses WorkspaceLayout with window objects that carry no
@@ -607,6 +780,124 @@ export default class WindowMosaicExtension extends Extension {
             mw.get_window_type() === Meta.WindowType.MODAL_DIALOG ||
             mw.is_attached_dialog() ||
             mw.get_transient_for() !== null;
+    }
+
+    _onFocusWindowChanged() {
+        const window = global.display.focus_window;
+        if (!window) return;
+
+        const prevFocusedId = this._lastFocusedWindowId;
+        this._lastFocusedWindowId = window.get_id();
+
+        if (!this._focusEligibleForRestore(window)) return;
+
+        const windowId = window.get_id();
+        Logger.log(`[FOCUS] Miniature focused ${windowId} (prev=${prevFocusedId})`);
+
+        Logger.log(`[FOCUS] Triggering restore ${windowId}`);
+        this.tilingManager._isSmartResizingBlocked = true;
+        WindowState.set(window, 'restoringFromMiniature', true);
+
+        this.miniatureManager.restoreMiniature(window, null);
+        // 'miniature-restored' signal fires synchronously → _onMiniatureRestored runs next
+    }
+
+    // Only a miniature that the user could sensibly want back qualifies; a maximized,
+    // excluded window, or one mid smart-resize, is left alone.
+    _focusEligibleForRestore(window) {
+        if (!this.windowingManager.isRelated(window)) return false;
+        if (this.windowingManager.isExcluded(window)) return false;
+        if (this.windowingManager.isMaximizedOrFullscreen(window)) return false;
+        if (!WindowState.get(window, IS_MINIATURE)) return false;
+        if (this.tilingManager._isSmartResizingBlocked) {
+            Logger.log(`[FOCUS] Skip restore ${window.get_id()}: smartResizingBlocked`);
+            return false;
+        }
+        return true;
+    }
+
+    _onMiniatureRestored(window) {
+        if (this._dndPendingWindowId === window.get_id()) {
+            this._dndScheduleRestore?.cancel();
+            this._dndPendingWindowId = null;
+        }
+        Logger.log(`[FOCUS] _onMiniatureRestored ${window.get_id()} (${window.get_wm_class?.() ?? '?'}): running smart resize`);
+        WindowState.remove(window, 'restoringFromMiniature');
+        this.tilingManager._isSmartResizingBlocked = false;
+
+        const workspace = window.get_workspace();
+        if (!workspace) return;
+        if (!this.isMosaicEnabledForWorkspace(workspace)) return;
+
+        if (this._restoreRetileOwnedElsewhere()) return;
+
+        const monitor = window.get_monitor();
+
+        const doTile = () => {
+            if (!isWindowAlive(window)) return;
+            // Capped as a window for its own pass, so the allocation shrinks everyone else first
+            // and no eject site can pick the window the user just brought back.
+            WindowState.set(window, 'restoringFromMiniature', true);
+            let fits;
+            try {
+                fits = this.tilingManager.measureEvent('restore', () => {
+                    if (this.tilingManager.retileWithAllocation(workspace, monitor, null, { dryRun: true }).overflow)
+                        return false;
+                    this.tilingManager.retileWithAllocation(workspace, monitor);
+                    return true;
+                });
+            } finally {
+                WindowState.remove(window, 'restoringFromMiniature');
+            }
+            // Not even at its threshold with everyone else at the floor, so it goes back to being a thumbnail.
+            if (!fits) this._refuseMiniatureRestore(window, workspace, monitor);
+        };
+
+        // Mutter drops move_resize_frame while the overview is open and only takes them
+        // again from 'hiding', so the pass waits for that.
+        if (Main.overview.visible) {
+            Logger.log('Deferring miniature restore tiling until the overview hides');
+            this._pendingOverviewHiddenCallbacks.push(doTile);
+        } else {
+            doTile();
+        }
+    }
+
+    _refuseMiniatureRestore(window, workspace, monitor) {
+        Logger.log(`Restore refused for ${window.get_id()}: no room above its threshold`);
+        this.tilingManager.retileWithAllocation(workspace, monitor);
+        this.animationsManager?.shakeRefusal(window.get_compositor_private());
+    }
+
+    // A drop's preview cleanup restores several miniatures in a row; retiling per restore
+    // re-miniaturizes them mid-drag and ping-pongs into a storm. The drag's own drop retile
+    // handles layout, so skip this heavy pass while that cleanup is running. An allocation that
+    // restored the window is already sizing everyone in its own pass.
+    _restoreRetileOwnedElsewhere() {
+        return !!this.dragHandler?._suppressRestoreRetile || this.tilingManager.isApplyingAllocation;
+    }
+
+    _onDndEnter() {
+        this._dndActive = true;
+    }
+
+    _onDndPositionChange(_dnd, x, y) {
+        if (!this._dndActive || !this.miniatureManager) return;
+        const window = this.miniatureManager.findMiniatureAtPoint(x, y);
+        if (window) {
+            if (this._dndPendingWindowId === window.get_id()) return;
+            this._dndPendingWindowId = window.get_id();
+            this._dndScheduleRestore(window);
+        } else {
+            this._dndScheduleRestore.cancel();
+            this._dndPendingWindowId = null;
+        }
+    }
+
+    _onDndLeave() {
+        this._dndActive = false;
+        this._dndScheduleRestore?.cancel();
+        this._dndPendingWindowId = null;
     }
 
     _setupKeybindings() {
@@ -747,8 +1038,8 @@ export default class WindowMosaicExtension extends Extension {
         Logger.log('SWAP: swapWindow call completed');
     }
 
-    // Teardown order is load-bearing (transients are released before the handlers they call
-    // into go away, handlers destroy before refs null).
+    // Teardown order is load-bearing (the miniature listener comes off before restore, transients
+    // are released before the handlers they call into go away, handlers destroy before refs null).
     disable() {
         // unlock-dialog keeps the extension alive on the lock screen; this still runs on full disable.
         Logger.log('Disabling extension');
@@ -762,6 +1053,8 @@ export default class WindowMosaicExtension extends Extension {
         this._teardownOverrides();
         this._removeKeybindings();
         this._teardownEarlyManagers();
+        this._teardownDnd();
+        this._teardownMiniatures();
         this.transientManager?.destroy();
         this.transientManager = null;
         this._disconnectSignals();
@@ -810,6 +1103,43 @@ export default class WindowMosaicExtension extends Extension {
             Main.sessionMode.disconnect(this._sessionModeUpdatedId);
             this._sessionModeUpdatedId = 0;
         }
+
+        if (this._focusWindowChangedId) {
+            global.display.disconnect(this._focusWindowChangedId);
+            this._focusWindowChangedId = 0;
+        }
+    }
+
+    _teardownDnd() {
+        if (this._dnd) {
+            if (this._dndEnterId) this._dnd.disconnect(this._dndEnterId);
+            if (this._dndPositionId) this._dnd.disconnect(this._dndPositionId);
+            if (this._dndLeaveId) this._dnd.disconnect(this._dndLeaveId);
+            this._dndEnterId = 0;
+            this._dndPositionId = 0;
+            this._dndLeaveId = 0;
+            this._dnd = null;
+        }
+        this._dndScheduleRestore?.cancel();
+        this._dndScheduleRestore = null;
+        this._dndActive = false;
+        this._dndPendingWindowId = null;
+    }
+
+    _teardownMiniatures() {
+        if (this.miniatureManager) {
+            // Disconnect listener first, otherwise restoreMiniature re-enters
+            // _onMiniatureRestored, scheduling timeouts that fire after windowHandler is nulled.
+            if (this._miniatureRestoredId)
+                this.miniatureManager.disconnect(this._miniatureRestoredId);
+            this._miniatureRestoredId = 0;
+            // Restore miniatures to full size, otherwise users see scaled, click-dead windows post-disable.
+            this.miniatureManager.restoreAllMiniatures();
+            this.miniatureManager.destroy();
+            this.miniatureManager = null;
+        }
+
+        this._lastFocusedWindowId = null;
     }
 
     _disconnectSignals() {

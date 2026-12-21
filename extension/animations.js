@@ -8,6 +8,7 @@ import GLib from 'gi://GLib';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as constants from './constants.js';
 import * as WindowState from './windowState.js';
+import { MINIATURE_ANIM_KIND } from './windowState.js';
 import { getAnimationsEnabled, getSlowDownFactor } from './timing.js';
 import { MosaicConstraints } from './mosaicConstraint.js';
 import { followResize, pinFrameCorner, visibleFrameOrigin } from './resizeFollower.js';
@@ -89,7 +90,7 @@ export const AnimationsManager = GObject.registerClass({
     }
 
     // Drops entries whose actor no longer has the translation transition we
-    // started. Something else (a stash ease, an edge-tile preview) can take
+    // started. Something else (a miniature or stash ease, an edge-tile preview) can take
     // over the actor and call remove_all_transitions() without going through
     // removeAnimatingWindow, which would otherwise wedge animations-completed
     // for the rest of the session. Checking the real Clutter state here means
@@ -202,8 +203,13 @@ export const AnimationsManager = GObject.registerClass({
             return;
         }
 
+        // A tiny restore effect animates scale on this actor and takes recovery when cut (see
+        // continueScaleUp in miniature.js); adding our own scale easing on top clashes with it for
+        // the same property.
+        const skipScale = WindowState.get(window, MINIATURE_ANIM_KIND) !== undefined;
+
         if (this._isRedundantRetile(window, targetRect)) {
-            Logger.log(`[ANIM-DIAG] redundant retile skipped for ${window.get_id()}: target=(${targetRect.x},${targetRect.y} ${targetRect.width}x${targetRect.height}), actorScale=${windowActor.scale_x?.toFixed(3)},${windowActor.scale_y?.toFixed(3)}`);
+            Logger.log(`[ANIM-DIAG] redundant retile skipped for ${window.get_id()}: target=(${targetRect.x},${targetRect.y} ${targetRect.width}x${targetRect.height}), miniAnimKind=${WindowState.get(window, MINIATURE_ANIM_KIND)}, actorScale=${windowActor.scale_x?.toFixed(3)},${windowActor.scale_y?.toFixed(3)}`);
             if (onComplete) onComplete();
             return;
         }
@@ -215,7 +221,7 @@ export const AnimationsManager = GObject.registerClass({
         const currentScaleX = windowActor.scale_x;
         const currentScaleY = windowActor.scale_y;
         const currentRotation = windowActor.rotation_angle_z;
-        const visibleOrigin = visibleFrameOrigin(window, windowActor);
+        const visibleOrigin = skipScale ? null : visibleFrameOrigin(window, windowActor);
 
         const effectiveDuration = Math.ceil(duration * getSlowDownFactor());
         SizeChangeEffect.adoptSnapshot(windowActor, targetRect, effectiveDuration);
@@ -227,15 +233,17 @@ export const AnimationsManager = GObject.registerClass({
         this._cancelResizeFollower(window.get_id());
 
         this._animatingWindows.set(window.get_id(), windowActor);
-        // skipScale rides along because releaseSizeClaim can flip it mid-ease; a later call to
-        // the same target is then not already-delivered, since that pass only applied position.
-        this._animatingTargets.set(window.get_id(), { ...targetRect, skipScale: false });
+        // skipScale rides along so a later call to the same target, once skipScale
+        // drops (the miniature ease that owned scale has since finished), isn't
+        // mistaken for already-delivered: that earlier pass never actually applied
+        // the scale/size half of this target, only position.
+        this._animatingTargets.set(window.get_id(), { ...targetRect, skipScale });
 
         const animationMode = this._pickAnimationMode({ mode, subtle, firstPlacement });
 
         this._primeAndEase(window, windowActor, targetRect, {
             currentFrame, currentTx, currentTy, currentScaleX, currentScaleY, currentRotation, slideInOffset, visibleOrigin,
-            userOp, skipScale: false, effectiveDuration, animationMode, firstPlacement, onComplete, hold, ease,
+            userOp, skipScale, effectiveDuration, animationMode, firstPlacement, onComplete, hold, ease,
         });
     }
 
@@ -389,7 +397,7 @@ export const AnimationsManager = GObject.registerClass({
     }
 
     // Bounce is reserved for a window joining or leaving the workspace. Everything
-    // else (swap, monitor change, exclusion, smart resize, edge snap)
+    // else (miniaturize, swap, monitor change, exclusion, smart resize, edge snap)
     // keeps the same membership and stays subtle.
     _pickAnimationMode({ mode, subtle, firstPlacement }) {
         if (mode !== null) return mode;
@@ -516,7 +524,8 @@ export const AnimationsManager = GObject.registerClass({
         }));
     }
 
-    // A takeover stop stays silent; whoever interrupted owns translation from then on.
+    // Shared with the miniature path, whose leg ends on the slot rect instead of zero. A takeover
+    // stop stays silent; whoever interrupted owns translation from then on.
     animateTranslation(window, windowActor, { fromTx, fromTy, toTx, toTy, duration, onComplete, ease = null, fromRotation = 0, size = null }) {
         const id = window.get_id();
         this._stopTranslationTimeline(id);
@@ -589,7 +598,7 @@ export const AnimationsManager = GObject.registerClass({
         if (onComplete) onComplete();
     }
 
-    // Translation ownership moves to a takeover ease (drag preview); a running
+    // Translation ownership moves to a takeover ease (miniature, drag preview); a running
     // timeline would keep writing it behind their back.
     stopTranslationEase(windowId) {
         this._stopTranslationTimeline(windowId);
@@ -724,8 +733,8 @@ export const AnimationsManager = GObject.registerClass({
                 continue;
             }
 
-            // Include held siblings too (the grabbed window): they're real neighbors for
-            // direction purposes even though they're excluded from windowLayouts.
+            // Include held siblings too (pending miniatures, the grabbed window): they're real
+            // neighbors for direction purposes even though they're excluded from windowLayouts.
             const { slideInOffset, ease } = this._planEntrance(
                 window, rect, windowLayouts, heldLayouts, pushDistance, isFirstPlacement, introduced);
 

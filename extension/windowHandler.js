@@ -13,6 +13,7 @@ import * as Logger from './logger.js';
 import * as constants from './constants.js';
 import { TileZone } from './constants.js';
 import * as WindowState from './windowState.js';
+import { IS_MINIATURE } from './windowState.js';
 import { moveWindowToWorkspace, consumeExpectedMove } from './workspaceMove.js';
 import { ComputedLayouts, MosaicModel } from './mosaicModel.js';
 import { MosaicConstraints } from './mosaicConstraint.js';
@@ -314,7 +315,10 @@ export const WindowHandler = GObject.registerClass({
 
     // These signals only fire once a change has landed, so the frame is what the window really
     // got, and taking it as the new intent is what keeps the model honest when a client refuses.
+    // Miniatures are skipped since their frame is unscaled and would overwrite what the scale
+    // is derived from.
     _learnFrame(win) {
+        if (WindowState.get(win, IS_MINIATURE)) return;
         const inFlight = MosaicConstraints.regionInFlight(win);
         if (inFlight) {
             MosaicModel.learn(win, { ...inFlight });
@@ -344,7 +348,9 @@ export const WindowHandler = GObject.registerClass({
         const tiling = this.tilingManager;
         if (Main.overview.visible || tiling.isDragging || tiling.isResizing || tiling.grabbedWindowId === win.get_id())
             return true;
-        return ['isEnteringSacred', 'unmaximizing', 'sacredRestore'].some(flag => WindowState.get(win, flag));
+        if (WindowState.get(win, WindowState.MINIATURE_ANIM_KIND) !== undefined)
+            return true;
+        return [WindowState.PENDING_MINIATURE, 'isEnteringSacred', 'unmaximizing', 'sacredRestore'].some(flag => WindowState.get(win, flag));
     }
 
     _outsideMosaicSlot(win) {
@@ -473,7 +479,7 @@ export const WindowHandler = GObject.registerClass({
                     return GLib.SOURCE_REMOVE;
                 }
                 if (this.tilingManager.retileWithAllocation(workspace, monitor, window, { dryRun: true }).overflow) {
-                    Logger.log('Re-include: does not fit with everyone at threshold; becomes transient');
+                    Logger.log('Re-include: does not fit even at floor sizes; becomes transient');
                     this._ext.transientManager.add(window, { foreground: window.has_focus() });
                     return GLib.SOURCE_REMOVE;
                 }
@@ -598,6 +604,10 @@ export const WindowHandler = GObject.registerClass({
         Logger.log(`onWindowDestroyed: ${windowId}`);
 
         this.disconnectWindowSignals(window);
+
+        if (this._ext.miniatureManager && WindowState.get(window, IS_MINIATURE)) {
+            this._ext.miniatureManager.destroyMiniature(window);
+        }
 
         this.edgeTilingManager.clearWindowState(window);
 
@@ -901,7 +911,7 @@ export const WindowHandler = GObject.registerClass({
         return await this.tilingManager.measureEvent('open', () => {
             const fits = !this.tilingManager.retileWithAllocation(workspace, monitor, window, { dryRun: true, overrideSize: targetSize }).overflow;
             if (!fits) {
-                Logger.log('Window does not fit with every sibling at its threshold; becomes transient');
+                Logger.log('Window does not fit even with every sibling at its floor; becomes transient');
                 this._ext.transientManager.add(window, { foreground: true, arriving: true });
                 return workspace;
             }
@@ -913,6 +923,10 @@ export const WindowHandler = GObject.registerClass({
     _ensureFitsBlocked(window, workspace) {
         if (this._ext && !this._ext.isMosaicEnabledForWorkspace(workspace)) {
             Logger.log('ensureWindowFits: Skipping - mosaic disabled for workspace');
+            return true;
+        }
+        if (WindowState.get(window, 'restoringFromMiniature')) {
+            Logger.log(`ensureWindowFits: Skipping - restoring from miniature for ${window.get_id()}`);
             return true;
         }
         return false;
@@ -1497,7 +1511,7 @@ export const WindowHandler = GObject.registerClass({
 
         // On destroy, both the 'unmanaged' handler and the workspace
         // 'window-removed' signal land here, so dedupe to keep the retile/restore
-        // pipeline from running twice.
+        // pipeline (and miniature auto-restore) from running twice.
         const now = monotonicNow();
         const lastHandled = WindowState.get(window, 'removalHandledAt');
         if (lastHandled && now - lastHandled < constants.SAFETY_TIMEOUT_BUFFER_MS) {

@@ -25,6 +25,8 @@ export const DragHandler = GObject.registerClass({
 
         this._draggedWindow = null;
         this._edgeTileGhostWindows = [];
+        this._previewMiniaturizedWindows = [];
+        this._miniatureCreatedId = 0;
         this._dragMonitorId = null;
         this._currentZone = TileZone.NONE;
         this._dragPositionChangedId = 0;
@@ -36,6 +38,7 @@ export const DragHandler = GObject.registerClass({
         this._pendingRelease = null;
         this._currentGrabOp = null;
         this._restoreSettlesAt = 0;
+        this._suppressRestoreRetile = false;
         this._skipNextTiling = null;
         this._lastReorderMonitor = null;
     }
@@ -61,6 +64,34 @@ export const DragHandler = GObject.registerClass({
         this._edgeTileGhostWindows = [];
     }
 
+    _disconnectMiniatureCreated() {
+        if (!this._miniatureCreatedId) return;
+        this._ext.miniatureManager?.disconnect(this._miniatureCreatedId);
+        this._miniatureCreatedId = 0;
+    }
+
+    // The preview miniaturizes for real, and nothing in the mosaic un-miniaturizes by itself,
+    // so leaving the zone (or dropping outside it) is the only thing that can return these.
+    _restorePreviewMiniatures() {
+        const miniatureManager = this._ext.miniatureManager;
+        // restoreMiniature fires 'miniature-restored' synchronously, and its handler retiles;
+        // during this drop that retile would re-miniaturize the window (isDragging still true),
+        // switching it back so the next entry restores it again in a loop. The drop's own
+        // _endReorderAndRetile performs the single authoritative retile, so silence the per-restore
+        // one.
+        this._suppressRestoreRetile = true;
+        try {
+            for (const win of this._previewMiniaturizedWindows) {
+                if (!miniatureManager || !WindowState.get(win, WindowState.IS_MINIATURE)) continue;
+                Logger.log(`Edge preview cancelled - restoring miniature ${win.get_id()}`);
+                miniatureManager.restoreMiniature(win, null, { activate: false });
+            }
+        } finally {
+            this._suppressRestoreRetile = false;
+        }
+        this._previewMiniaturizedWindows = [];
+    }
+
     _grabPosition() {
         if (!this._grabSprite) {
             const [x, y] = global.get_pointer();
@@ -77,6 +108,11 @@ export const DragHandler = GObject.registerClass({
         this._grabSprite = sprite;
         this._grabStartRect = isMoveGrabOp(grabpo) ? window.get_frame_rect() : null;
         this._grabMovedAway = false;
+        // Keyboard-driven grabs (Alt+F8 resize, Alt+Tab+move) skip the click overlay
+        // entirely, so a miniature could otherwise be manipulated without ever restoring.
+        if (WindowState.get(window, WindowState.IS_MINIATURE)) {
+            this._ext.miniatureManager?.restoreMiniature(window, null);
+        }
 
         this._currentGrabOp = grabpo;
         if (isResizeGrabOp(grabpo)) {
@@ -107,6 +143,18 @@ export const DragHandler = GObject.registerClass({
 
         // Only monitor crossings from this drag should retile a source on drop.
         WindowState.remove(window, 'leftMonitor');
+
+        // The edge preview is the only thing that miniaturizes mid-drag, so whatever gets
+        // created while the grab is live is ours to return if the drop never happens.
+        if (!this._miniatureCreatedId && this._ext.miniatureManager) {
+            // The preview re-miniaturizes the same window on every move into the zone, so dedupe;
+            // otherwise the restore loop returns the same window dozens of times.
+            this._miniatureCreatedId = this._ext.miniatureManager.connect('miniature-created',
+                (_mgr, win) => {
+                    if (!this._previewMiniaturizedWindows.includes(win))
+                        this._previewMiniaturizedWindows.push(win);
+                });
+        }
 
         const windowState = this.edgeTilingManager.getWindowState(window);
 
@@ -141,7 +189,7 @@ export const DragHandler = GObject.registerClass({
             window && !this.windowingManager.isMaximizedOrFullscreen(window)
         ) {
             // Build the mosaic before drag mode starts; after isDragging is set, the
-            // allocator no longer runs and could not form the mosaic around the held window.
+            // mosaic no longer miniaturizes and could not form around the held window.
             Logger.log('Edge tiling: building mosaic for the windows that left the tile');
             this.tilingManager.tileWorkspaceWindows(
                 window.get_workspace(), window, window.get_monitor(), false);
@@ -289,7 +337,9 @@ export const DragHandler = GObject.registerClass({
                 this._skipNextTiling = null;
                 return GLib.SOURCE_REMOVE;
             }, 'dragHandler_skipTilingSwap');
+            this._previewMiniaturizedWindows = [];
         } else {
+            this._restorePreviewMiniatures();
             this._skipNextTiling = null;
         }
     }
@@ -320,6 +370,9 @@ export const DragHandler = GObject.registerClass({
         Logger.log(`Edge tiling: apply result = ${success}`);
 
         if (success) {
+            // The preview's miniatures are already genuine, so the tile just retains them.
+            Logger.log(`Edge tile confirmed - keeping ${this._previewMiniaturizedWindows.length} miniatures`);
+            this._previewMiniaturizedWindows = [];
             this.tilingManager.pinEdgePreview(window.get_workspace());
 
             this._timeoutRegistry.add(constants.RETILE_DELAY_MS, () => {
@@ -334,6 +387,7 @@ export const DragHandler = GObject.registerClass({
     // The window retains whatever the mosaic held for it, namely where it originated.
     _abandonDrop() {
         this.clearGhostWindows();
+        this._restorePreviewMiniatures();
         this._skipNextTiling = null;
     }
 
@@ -346,6 +400,9 @@ export const DragHandler = GObject.registerClass({
         this.tilingManager.clearDragRemainingSpace();
 
         this.clearGhostWindows();
+        // Entries still listed here belong to a preview that never reached a tile.
+        this._restorePreviewMiniatures();
+        this._disconnectMiniatureCreated();
     }
 
     _endReorderAndRetile(window, grabpo) {
@@ -472,14 +529,14 @@ export const DragHandler = GObject.registerClass({
                          !this.edgeTilingManager.isEdgeTiled(w));
 
         // A lone window able to fill the opposite half is auto-tiled there on drop, so it
-        // gets its own tile preview. Shrinking the mosaic for it here would preview something that
-        // won't occur.
+        // gets its own tile preview. Miniaturizing it here would preview something that won't
+        // occur.
         const pairsIntoOppositeHalf =
             mosaicWindows.length === 1 &&
             (zone === TileZone.LEFT_FULL || zone === TileZone.RIGHT_FULL) &&
             this.edgeTilingManager.isEdgeTileable(mosaicWindows[0], remainingSpace);
 
-        // Determined before tiling, because the tile pass is what sizes the rest around the zone.
+        // Determined before tiling, because the tile pass is now what miniaturizes.
         this.tilingManager.setDragAllocationAllowed(!pairsIntoOppositeHalf);
         this.tilingManager.tileWorkspaceWindows(workspace, this._draggedWindow, monitor, false);
 
@@ -511,6 +568,8 @@ export const DragHandler = GObject.registerClass({
         this.tilingManager.setDragAllocationAllowed(true);
 
         this.clearGhostWindows();
+        // Before the tile pass, so the layout finds them back at full size.
+        this._restorePreviewMiniatures();
 
         // Switch straight to the layout beneath the cursor, the one the drop pins. Putting the pre-
         // zone layout back here instead means the reordering pass on the next pointer move right
@@ -537,11 +596,21 @@ export const DragHandler = GObject.registerClass({
 
     destroy() {
         this._disconnectDragListener(this._draggedWindow);
+        this._disconnectMiniatureCreated();
         this._timeoutRegistry.remove(this._untileTimeout);
         this._untileTimeout = 0;
         this._pendingRelease = null;
         this._grabSprite = null;
 
+        for (const win of this._previewMiniaturizedWindows) {
+            const actor = win.get_compositor_private();
+            if (actor && !actor.is_destroyed()) {
+                this.animationsManager?.stopTranslationEase(win.get_id());
+                actor.remove_all_transitions();
+                actor.set_scale(1, 1);
+                actor.set_translation(0, 0, 0);
+            }
+        }
         this.clearGhostWindows();
         this._skipNextTiling = null;
         this._draggedWindow = null;
