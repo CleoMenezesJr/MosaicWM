@@ -96,7 +96,7 @@ function allocationKey(participants, area) {
     return `${area.x},${area.y},${area.width},${area.height}|${parts.join(';')}`;
 }
 
-const NO_ALLOCATION_OPTS = Object.freeze({ overrideSize: null, favorFocused: false, sizesOnly: false, holdSize: null, without: null });
+const NO_ALLOCATION_OPTS = Object.freeze({ overrideSize: null, favorFocused: false, holdSize: null, without: null });
 
 export const TilingManager = GObject.registerClass({
     GTypeName: 'MosaicTilingManager',
@@ -3555,8 +3555,7 @@ export const TilingManager = GObject.registerClass({
     }
 
     _chooseAllocation(allocate, anyFits, heldFits, participants) {
-        const held = this._allocationOpts.sizesOnly && heldFits ? allocate(heldFits) : null;
-        const result = held?.fits ? held : this._pickAllocation(allocate, anyFits, heldFits, participants);
+        const result = this._pickAllocation(allocate, anyFits, heldFits, participants);
         if (result.grown) {
             const { id, from, to } = result.grown;
             Logger.log(`[ALLOCATOR] focused ${id} grows ${from.width}x${from.height} -> ${to.width}x${to.height} from the others`);
@@ -3712,12 +3711,12 @@ export const TilingManager = GObject.registerClass({
 
     // overrideSize only matters to a dry run that places the reference as a candidate.
     // favorFocused: the focused window takes from the others first. The memo ignores MRU, so later
-    // passes on the same set keep that answer. sizesOnly keeps the arrangement on screen.
-    retileWithAllocation(workspace, monitor, reference = null, { dryRun = false, keepOversized = false, overrideSize = null, favorFocused = false, sizesOnly = false, holdSize = null, without = null } = {}) {
+    // passes on the same set keep that answer.
+    retileWithAllocation(workspace, monitor, reference = null, { dryRun = false, keepOversized = false, overrideSize = null, favorFocused = false, holdSize = null, without = null } = {}) {
         // A pass can run fit probes of its own before it allocates; those must hand the outer
         // pass its settings back, not clear them.
         const outer = this._allocationOpts;
-        this._allocationOpts = { overrideSize, favorFocused, sizesOnly, holdSize, without };
+        this._allocationOpts = { overrideSize, favorFocused, holdSize, without };
         try {
             return this.tileWorkspaceWindows(workspace, reference, monitor, keepOversized, false, dryRun);
         } finally {

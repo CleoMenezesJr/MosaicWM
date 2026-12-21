@@ -21,6 +21,11 @@
       <summary>Restore window</summary>
       <description>Move the active window down the tiling stack, back to the mosaic</description>
     </key>
+    <key name="grow-window" type="as">
+      <default>['&lt;Super&gt;e']</default>
+      <summary>Grow window</summary>
+      <description>Grow the active window back toward its preferred size, taking space from the other mosaic windows</description>
+    </key>
     <key name="swap-left" type="as">
       <default>['&lt;Super&gt;&lt;Alt&gt;Left']</default>
       <summary>Swap window to the left</summary>

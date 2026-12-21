@@ -139,7 +139,6 @@ export const SMART_RESIZE_FLOOR_FRACTION = 1 / 4;
 // The focused window can take this share of each other window's size (per side) to get closer to
 // its preferred.
 export const ALLOCATOR_FOCUS_STEAL_FRACTION = 0.15;
-export const FOCUS_GROW_DELAY_MS = 50;
 
 export const SLIDE_IN_OFFSET_PX = 100;
 // An unmapped entrant holds the reflow so its slide and the push it causes start together.

@@ -40,14 +40,9 @@ export const WindowHandler = GObject.registerClass({
         this._windowTracker = Shell.WindowTracker.get_default();
         this._startupChangedId = this._windowTracker.connect('startup-sequence-changed',
             (tracker, sequence) => this._onStartupSequenceChanged(sequence));
-        this._focusGrowTimer = null;
-        this._focusGrowId = global.display.connect('notify::focus-window', () => this._scheduleFocusGrow());
     }
 
     destroy() {
-        global.display.disconnect(this._focusGrowId);
-        if (this._focusGrowTimer) this._timeoutRegistry.remove(this._focusGrowTimer);
-        this._focusGrowTimer = null;
         this._windowTracker.disconnect(this._startupChangedId);
         this._shiftLaunches.clear();
         for (const entry of this._evaluationQueue)
@@ -555,27 +550,16 @@ export const WindowHandler = GObject.registerClass({
         return global.workspace_manager.get_active_workspace();
     }
 
-    // Only the window focus settles on grows; a hop through others on the way shouldn't resize them.
-    _scheduleFocusGrow() {
-        if (this._focusGrowTimer) this._timeoutRegistry.remove(this._focusGrowTimer);
+    growFocused() {
         const window = global.display.focus_window;
-        this._focusGrowTimer = window ? this._timeoutRegistry.add(constants.FOCUS_GROW_DELAY_MS, () => {
-            this._focusGrowTimer = null;
-            if (global.display.focus_window === window) this._growFocused(window);
-            return GLib.SOURCE_REMOVE;
-        }, 'windowHandler_focusGrow') : null;
-    }
-
-    _growFocused(window) {
         const tiling = this._ext.tilingManager;
-        const workspace = window.get_workspace();
+        const workspace = window?.get_workspace();
         if (!isWindowAlive(window) || !workspace || !this._ext.isMosaicEnabledForWorkspace(workspace) ||
             !WindowState.get(window, 'isConstrainedByMosaic') || this.windowingManager.isExcluded(window) ||
-            this.edgeTilingManager.isEdgeTiled(window) || tiling.isDragging || tiling.isResizing ||
-            Main.overview.visible)
+            this.edgeTilingManager.isEdgeTiled(window) || tiling.isDragging || tiling.isResizing)
             return;
-        Logger.log(`[ALLOCATOR] focus on ${window.get_id()}: growing it from the others`);
-        tiling.retileWithAllocation(workspace, window.get_monitor(), null, { keepOversized: true, favorFocused: true, sizesOnly: true });
+        Logger.log(`[ALLOCATOR] grow key on ${window.get_id()}: growing it from the others`);
+        tiling.retileWithAllocation(workspace, window.get_monitor(), null, { keepOversized: true, favorFocused: true });
     }
 
     _retileAfterWindowGone(removedWindow, workspace, monitor, options = {}) {

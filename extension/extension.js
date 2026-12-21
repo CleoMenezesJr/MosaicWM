@@ -624,6 +624,9 @@ export default class WindowMosaicExtension extends Extension {
         Main.wm.addKeybinding('restore-window', settings, Meta.KeyBindingFlags.NONE, Shell.ActionMode.NORMAL,
             () => this._onArrowShortcut('down'));
 
+        Main.wm.addKeybinding('grow-window', settings, Meta.KeyBindingFlags.NONE, Shell.ActionMode.NORMAL,
+            () => this.windowHandler.growFocused());
+
         Logger.log('Registering swap-left keybinding');
         Main.wm.addKeybinding('swap-left', settings, Meta.KeyBindingFlags.NONE, Shell.ActionMode.NORMAL,
             () => this._swapActiveWindow('left'));
@@ -788,6 +791,7 @@ export default class WindowMosaicExtension extends Extension {
         Main.wm.removeKeybinding('tile-right');
         Main.wm.removeKeybinding('maximize-window');
         Main.wm.removeKeybinding('restore-window');
+        Main.wm.removeKeybinding('grow-window');
         Main.wm.removeKeybinding('swap-left');
         Main.wm.removeKeybinding('swap-right');
         Main.wm.removeKeybinding('swap-up');
