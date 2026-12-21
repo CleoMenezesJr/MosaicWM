@@ -887,6 +887,16 @@ export const WindowHandler = GObject.registerClass({
         const sacred = await this._ensureFitsSacred(window, workspace, monitor);
         if (sacred.handled) return sacred.result;
 
+        // A client can drop the maximize it mapped with before this window's signals are connected,
+        // so the notify handler never clears the mark; left set, it skips the preferred size below
+        // and turns every later maximize or fullscreen into a birth instead of an isolation.
+        if (WindowState.get(window, 'openedMaximized')) {
+            Logger.log(`Window ${window.get_id()} was born maximized but arrives as a normal window; dropping the birth mark`);
+            WindowState.remove(window, 'openedMaximized');
+            WindowState.remove(window, 'unmaximizing');
+            WindowState.remove(window, 'isEnteringSacred');
+        }
+
         // Already constrained, so sibling frames may not have settled yet; tile directly to avoid false overflow.
         if (WindowState.get(window, 'isConstrainedByMosaic')) {
             Logger.log(`ensureWindowFits: Window ${window.get_id()} already constrained by mosaic - tiling directly`);
