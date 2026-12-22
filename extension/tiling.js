@@ -101,13 +101,16 @@ function packingArea(area) {
 // frame is the exception, since it never moves unless a late resize lands.
 function allocationKey(participants, area) {
     const parts = participants.map(p => [
-        p.id, p.mode, p.fixed ? 1 : 0, p.capAtThreshold ? 1 : 0,
+        p.id, p.mode, p.fixed ? 1 : 0,
         p.preferred.width, p.preferred.height, p.min.width, p.min.height, p.threshold.width, p.threshold.height,
         p.fixed ? `${p.current.width}x${p.current.height}` : '',
         p.mode === 'thumbnail' ? `${p.aspectRef.width}x${p.aspectRef.height}` : '',
     ].join(','));
-    return `${area.x},${area.y},${area.width},${area.height}|${parts.join(';')}`;
+    // Windows come in focus order, and focus alone must not cost the mosaic its answer.
+    return `${area.x},${area.y},${area.width},${area.height}|${parts.sort().join(';')}`;
 }
+
+const cappedIds = participants => participants.filter(p => p.capAtThreshold).map(p => p.id).join();
 
 const NO_ALLOCATION_OPTS = Object.freeze({ overrideSize: null, favorFocused: false, holdSize: null, without: null });
 
@@ -3765,8 +3768,9 @@ export const TilingManager = GObject.registerClass({
     }
 
     // postKey is the key the next pass will build once this result is applied (modes flipped),
-    // so the settle retile that follows every apply costs nothing.
-    _memoizedAllocation(participants, tileArea, workspace = null, remember = true, holdArrangement = false) {
+    // so the settle retile that follows every apply costs nothing. A dry run keeps its own slot: when
+    // an arrival doesn't get in, the layout on screen is still the one to come back to.
+    _memoizedAllocation(participants, tileArea, workspace = null, remember = true, holdArrangement = false, dryRun = false) {
         const key = allocationKey(participants, tileArea);
         const slots = this._allocationSlots(workspace);
         const slot = `${tileArea.x},${tileArea.y}`;
@@ -3777,8 +3781,9 @@ export const TilingManager = GObject.registerClass({
         const live = this.isResizing;
         const anyFits = sizes => !this._tile(sizes, tileArea, true).overflow;
         const heldFits = holdArrangement ? this._heldArrangementFits(participants, tileArea) : null;
-        if (!this._allocationOpts.favorFocused && this._canReuseAllocation(memo, key, live, participants, heldFits ?? anyFits))
-            return memo.result;
+        const known = this._knownAllocation(slots, slot, remember && !dryRun, m =>
+            this._canReuseAllocation(m, key, live, participants, heldFits ?? anyFits));
+        if (known) return known.result;
 
         const allocate = fits => sizeAllocator.allocate({
             participants,
@@ -3791,8 +3796,15 @@ export const TilingManager = GObject.registerClass({
             tileArea, workspace, remember);
         const flipped = participants.map(p => ({ ...p, mode: result.entries.get(p.id)?.mode ?? p.mode }));
         if (remember)
-            slots.set(slot, { key, postKey: allocationKey(flipped, tileArea), result, live, at: monotonicNow() });
+            slots.set(dryRun ? `dry:${slot}` : slot, { key, postKey: allocationKey(flipped, tileArea), result, live, caps: cappedIds(participants), at: monotonicNow() });
         return result;
+    }
+
+    _knownAllocation(slots, slot, keep, reusable) {
+        if (this._allocationOpts.favorFocused) return null;
+        const known = [slots.get(slot), slots.get(`dry:${slot}`)].find(reusable) ?? null;
+        if (known && keep) slots.set(slot, known);
+        return known;
     }
 
     // A settling pass lays out the arrangement on screen first, so sizes that only fit some other
@@ -3921,10 +3933,17 @@ export const TilingManager = GObject.registerClass({
     _canReuseAllocation(memo, key, live, participants, fits) {
         // A grab's answer never restores, and the release pass often has the same key.
         if (!memo || (memo.live && !live)) return false;
-        if (memo.key === key || memo.postKey === key) return true;
+        if (memo.key === key || memo.postKey === key) return this._answersCaps(memo, participants);
         return live && memo.result.fits &&
             monotonicNow() - memo.at < constants.ALLOCATOR_RESIZE_THROTTLE_MS &&
             this._allocationStillFits(memo.result, participants, fits);
+    }
+
+    // Nobody is capped once focus leaves for a transient or a dialog, but the mosaic itself didn't
+    // change, so the last answer stands; a new one would reshuffle it.
+    _answersCaps(memo, participants) {
+        const caps = cappedIds(participants);
+        return memo.caps === caps || (caps === '' && memo.result.fits);
     }
 
     // A tick inside the throttle only reuses the old answer while it still packs with the grabbed
@@ -4050,7 +4069,7 @@ export const TilingManager = GObject.registerClass({
         if (participants.length === 0) return null;
 
         const result = this._memoizedAllocation(participants, tileArea, workspace, !hasCandidate,
-            !hasCandidate && this._holdsArrangement(pool, workspace));
+            !hasCandidate && this._holdsArrangement(pool, workspace), !apply);
         const byId = new Map(participants.map(p => [p.id, p]));
         Logger.log(`[ALLOCATOR] s=${result.s.toFixed(4)} fits=${result.fits} ${[...result.entries.values()]
             .map(e => {
