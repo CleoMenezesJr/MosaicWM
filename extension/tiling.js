@@ -93,7 +93,8 @@ function allocationKey(participants, area) {
         p.preferred.width, p.preferred.height, p.min.width, p.min.height, p.threshold.width, p.threshold.height,
         p.fixed ? `${p.current.width}x${p.current.height}` : '',
     ].join(','));
-    return `${area.x},${area.y},${area.width},${area.height}|${parts.join(';')}`;
+    // Windows come in focus order, and focus alone must not cost the mosaic its answer.
+    return `${area.x},${area.y},${area.width},${area.height}|${parts.sort().join(';')}`;
 }
 
 const NO_ALLOCATION_OPTS = Object.freeze({ overrideSize: null, favorFocused: false, holdSize: null, without: null });
@@ -3511,7 +3512,9 @@ export const TilingManager = GObject.registerClass({
             this._windowingManager.isMaximizedOrFullscreen(w));
     }
 
-    _memoizedAllocation(participants, tileArea, workspace = null, remember = true, holdArrangement = false) {
+    // A dry run keeps its own slot: when an arrival doesn't get in, the layout on screen is still the
+    // one to come back to.
+    _memoizedAllocation(participants, tileArea, workspace = null, remember = true, holdArrangement = false, dryRun = false) {
         const key = allocationKey(participants, tileArea);
         const slots = this._allocationSlots(workspace);
         const slot = `${tileArea.x},${tileArea.y}`;
@@ -3521,8 +3524,9 @@ export const TilingManager = GObject.registerClass({
         const live = this.isResizing;
         const anyFits = sizes => !this._tile(sizes, tileArea, true).overflow;
         const heldFits = holdArrangement ? this._heldArrangementFits(participants, tileArea) : null;
-        if (!this._allocationOpts.favorFocused && this._canReuseAllocation(memo, key, live, participants, heldFits ?? anyFits))
-            return memo.result;
+        const known = this._knownAllocation(slots, slot, remember && !dryRun, m =>
+            this._canReuseAllocation(m, key, live, participants, heldFits ?? anyFits));
+        if (known) return known.result;
 
         const allocate = fits => sizeAllocator.allocate({
             participants,
@@ -3532,8 +3536,15 @@ export const TilingManager = GObject.registerClass({
         });
         const result = this._chooseAllocation(allocate, anyFits, heldFits, participants);
         if (remember)
-            slots.set(slot, { key, result, live, at: monotonicNow() });
+            slots.set(dryRun ? `dry:${slot}` : slot, { key, result, live, at: monotonicNow() });
         return result;
+    }
+
+    _knownAllocation(slots, slot, keep, reusable) {
+        if (this._allocationOpts.favorFocused) return null;
+        const known = [slots.get(slot), slots.get(`dry:${slot}`)].find(reusable) ?? null;
+        if (known && keep) slots.set(slot, known);
+        return known;
     }
 
     // A settling pass lays out the arrangement on screen first, so sizes that only fit some other
@@ -3667,7 +3678,7 @@ export const TilingManager = GObject.registerClass({
         if (participants.length === 0) return null;
 
         const result = this._memoizedAllocation(participants, tileArea, workspace, !hasCandidate,
-            !hasCandidate && this._holdsArrangement(pool, workspace));
+            !hasCandidate && this._holdsArrangement(pool, workspace), !apply);
         const byId = new Map(participants.map(p => [p.id, p]));
         Logger.log(`[ALLOCATOR] s=${result.s.toFixed(4)} fits=${result.fits} ${[...result.entries.values()]
             .map(e => {
