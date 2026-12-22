@@ -525,8 +525,9 @@ export const AnimationsManager = GObject.registerClass({
     }
 
     // Shared with the miniature path, whose leg ends on the slot rect instead of zero. A takeover
-    // stop stays silent; whoever interrupted owns translation from then on.
-    animateTranslation(window, windowActor, { fromTx, fromTy, toTx, toTy, duration, onComplete, ease = null, fromRotation = 0, size = null }) {
+    // stop stays silent; whoever interrupted owns translation from then on. A window leaving the
+    // strip can be handed over still tilted, so any move straightens what it finds.
+    animateTranslation(window, windowActor, { fromTx, fromTy, toTx, toTy, duration, onComplete, ease = null, fromRotation = windowActor.rotation_angle_z, size = null }) {
         const id = window.get_id();
         this._stopTranslationTimeline(id);
         // A clockless timeline never ticks; binding it to the actor picks up the stage view's clock.

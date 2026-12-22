@@ -56,6 +56,7 @@ export function applyMiniatureActorState(actor, scale, targetX, targetY) {
     actor.set_pivot_point(0, 0);
     actor.remove_all_transitions();
     actor.set_scale(scale, scale);
+    actor.rotation_angle_z = 0;
     const { tx, ty } = frameTranslation(actor, scale, targetX, targetY);
     actor.set_translation(tx, ty, 0);
     Logger.log(`[MINIATURE] applyMiniatureActorState: actor=( ${ax},${ay} ${actorW}x${actorH}) target=(${targetX},${targetY}) scale=${scale} tx=${tx} ty=${ty} FINAL_SIZE=${Math.round(actorW * scale)}x${Math.round(actorH * scale)}`);
@@ -108,6 +109,7 @@ export function animateMiniatureToTarget(actor, window, scale, targetX, targetY,
     actor.ease({
         translation_x: targetTx,
         translation_y: targetTy,
+        rotation_angle_z: 0,
         duration: scaledDuration,
         mode: Clutter.AnimationMode.EASE_OUT_QUAD,
         onStopped: (isFinished) => {
@@ -787,6 +789,7 @@ export const MiniatureManager = GObject.registerClass({
             scale_y: scale,
             translation_x: toTx,
             translation_y: toTy,
+            rotation_angle_z: 0,
             duration,
             mode,
             onStopped,
@@ -907,6 +910,7 @@ export const MiniatureManager = GObject.registerClass({
             windowActor.set_pivot_point(0, 0);
             windowActor.set_scale(1.0, 1.0);
             windowActor.set_translation(0, 0, 0);
+            windowActor.rotation_angle_z = 0;
         }
         const [finalAx, finalAy] = windowActor.get_position();
         const [finalW, finalH] = windowActor.get_size();
