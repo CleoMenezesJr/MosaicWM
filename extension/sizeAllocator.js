@@ -282,6 +282,18 @@ function holdOneAsWindow(participants, run, free) {
     return free;
 }
 
+// The user can ask for any thumbnail back, so a mosaic only holds while each member still fits at its
+// threshold with the others at the floor. Members held for just this pass count as free, or the
+// answer would flip once the hold ends and the last window in would bounce.
+export function everyoneCanReturn(participants, fits) {
+    const pool = participants.map(p => ({ ...p, fixed: p.immovable, capAtThreshold: false }));
+    const rates = ratesOf(pool, 0);
+    const opts = { restoreMarginPx: 0, allowRestore: false };
+    return pool.every(back => back.fixed || fits(
+        entriesAt(pool.map(p => (p === back ? { ...p, capAtThreshold: true } : p)), rates, 1, opts)
+            .map(e => ({ id: e.id, width: e.size.width, height: e.size.height }))));
+}
+
 function allocateOnce(pool, fits, previousS, opts, slope, tolerancePx) {
     const rates = ratesOf(pool, slope);
     const at = s => entriesAt(pool, rates, s, opts);

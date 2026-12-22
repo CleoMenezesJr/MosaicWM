@@ -2870,10 +2870,10 @@ export const TilingManager = GObject.registerClass({
     }
 
     // A single window never overflows; a maximized/fullscreen sibling always forces it.
-    _determineOverflow(tile_info, workspace_windows, reference) {
+    _determineOverflow(tile_info, workspace_windows, reference, allocation) {
         if (workspace_windows.length <= 1) return false;
         if (this._holdsSacredWindow(workspace_windows, reference)) return true;
-        return tile_info.overflow;
+        return tile_info.overflow || allocation?.trapsMember === true;
     }
 
     // Fold existing edge tiles into the pass. Returns { stop: true } when the caller must bail
@@ -2984,7 +2984,7 @@ export const TilingManager = GObject.registerClass({
 
         const tileArea = this._effectiveTileArea(work_area);
         this._prepareRestoreAllocation(meta_windows);
-        this._runAllocation(meta_windows, windows, tileArea, workspace, reference_meta_window, !dryRun);
+        const allocation = this._runAllocation(meta_windows, windows, tileArea, workspace, reference_meta_window, !dryRun);
 
         this._preapplyPendingMiniSizes(windows);
 
@@ -2997,7 +2997,7 @@ export const TilingManager = GObject.registerClass({
         let tile_info = this._tile(windows, tileArea, dryRun);
         this._activePinnedShape = null;
         this._activePinnedVertical = null;
-        const overflow = this._determineOverflow(tile_info, workspace_windows, reference_meta_window);
+        const overflow = this._determineOverflow(tile_info, workspace_windows, reference_meta_window, allocation);
 
         if (dryRun) return this._dryRunResult(overflow, workspace);
 
@@ -3673,6 +3673,7 @@ export const TilingManager = GObject.registerClass({
             id,
             mode: isThumb ? 'thumbnail' : 'window',
             fixed: restoring || (!isThumb && this._isHeldParticipant(w, reference, resizingWindowId)),
+            immovable: this._isImmovable(w, isThumb),
             capAtThreshold: !isThumb && this._isCappedParticipant(w, reference, focusId),
             mruRank: mru.get(id) ?? Number.MAX_SAFE_INTEGER,
             current: restoring ? this.getEffectiveWindowSize(w) : { width: d.width, height: d.height },
@@ -3683,6 +3684,10 @@ export const TilingManager = GObject.registerClass({
             aspectRef: { width: ref.width, height: ref.height },
             floor: sizeAtLongestSide(ref, constants.MINIATURE_TARGET_SIZE_PX),
         };
+    }
+
+    _isImmovable(w, isThumb) {
+        return !isThumb && !w.allows_resize?.() && !this._isSizePinned(w);
     }
 
     _isHeldParticipant(w, reference, resizingWindowId) {
@@ -4056,8 +4061,28 @@ export const TilingManager = GObject.registerClass({
         if (!result.fits) return result;
 
         this._borrowAllocatedSizes(result, participants, descriptors);
+        const trapsMember = this._trapsMember(result, participants, tileArea, workspace, reference, apply);
         if (apply) this._applyAllocation(result, participants, pool);
-        return result;
+        return { ...result, trapsMember };
+    }
+
+    // A dry run without a reference asks about the windows already here (a restore, a live resize),
+    // not about letting one in.
+    _trapsMember(result, participants, tileArea, workspace, reference, apply) {
+        if (this.isDragging || this.isResizing || (!apply && !reference)) return false;
+        if (![...result.entries.values()].some(e => e.mode === 'thumbnail')) return false;
+
+        const slots = this._allocationSlots(workspace);
+        const slot = `return:${tileArea.x},${tileArea.y}`;
+        const key = JSON.stringify([tileArea.width, tileArea.height, participants.map(p =>
+            [p.id, p.mode, p.immovable && p.current, p.preferred, p.min, p.threshold, p.aspectRef])]);
+        const memo = slots.get(slot);
+        if (memo?.key === key) return memo.traps;
+
+        const traps = !sizeAllocator.everyoneCanReturn(participants, sizes => !this._tile(sizes, tileArea, true).overflow);
+        if (traps) Logger.log('[ALLOCATOR] a thumbnail here could not come back as a window; counts as overflow');
+        slots.set(slot, { key, traps });
+        return traps;
     }
 
     _allocationPool(metaWindows, descriptors, reference, apply) {
