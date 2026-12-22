@@ -46,16 +46,36 @@ const StashEffect = GObject.registerClass({
 
 // A tilted quad's edge isn't antialiased. A window with a shadow hides that behind its transparent
 // margin; one without draws its own edge in steps. Fading the outer screen pixel stands in for the
-// margin. The copy is sampled plain linear like the window texture is when tilted; mipmaps blur
-// the text.
+// margin. At strip scale a screen pixel covers more than two texels, so one linear sample skips part
+// of the text and mipmaps blur it: four samples cover the pixel, and the sharpening gives back the
+// contrast that averaging takes. It stays off the border, where it would draw a bright line.
+// The pixel size comes from the derivative since the overview paints this at another scale; the
+// GLSL that GLES drivers get has no derivatives, so those keep the strip's size.
 const EdgeSmoothEffect = GObject.registerClass({
     GTypeName: 'MosaicEdgeSmoothEffect',
 }, class EdgeSmoothEffect extends Clutter.ShaderEffect {
     vfunc_get_static_snippet() {
-        return Cogl.Snippet.new(Cogl.SnippetHook.FRAGMENT, 'uniform vec2 edge_px;\n',
-            'vec2 uv = cogl_tex_coord_in[0].xy;\n' +
-            'vec2 d = min(uv, 1.0 - uv) * edge_px;\n' +
-            'cogl_color_out *= clamp(min(d.x, d.y), 0.0, 1.0);\n');
+        return Cogl.Snippet.new(Cogl.SnippetHook.FRAGMENT, `
+            uniform vec2 edge_px;
+            vec4 around(vec2 uv, vec2 a, vec2 b) {
+                return 0.25 * (texture2D(cogl_sampler0, uv + a) + texture2D(cogl_sampler0, uv - a) +
+                    texture2D(cogl_sampler0, uv + b) + texture2D(cogl_sampler0, uv - b));
+            }
+        `, `
+            vec2 uv = cogl_tex_coord_in[0].xy;
+            #ifdef GL_ES
+            vec2 px = 1.0 / edge_px;
+            #else
+            vec2 px = fwidth(uv);
+            #endif
+            vec2 d = min(uv, 1.0 - uv) / px;
+            float edge = min(d.x, d.y);
+            vec4 c = around(uv, px * 0.25, px * vec2(0.25, -0.25));
+            vec4 ring = around(uv, vec2(px.x, 0.0), vec2(0.0, px.y));
+            c = clamp(c + ${constants.STASH_SHARPEN} * clamp(edge - 2.0, 0.0, 1.0) * (c - ring), 0.0, 1.0);
+            c.rgb = min(c.rgb, c.aaa);
+            cogl_color_out = cogl_color_in * c * clamp(edge, 0.0, 1.0);
+        `);
     }
 
     vfunc_paint_target(...args) {

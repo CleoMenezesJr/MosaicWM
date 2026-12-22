@@ -177,6 +177,7 @@ export const SWAP_OPS_COMPACT_THRESHOLD = 8;
 export const STASH_VISIBLE_PX = 56;  // How much of a stashed window peeks above the edge
 export const STASH_SCALE = 0.45;
 export const STASH_TILT_DEG = -2;
+export const STASH_SHARPEN = 0.8;  // Contrast given back to a stashed window's downscaled text; 0 is none
 export const STASH_OVERLAP_PX = 24;  // Neighbours in the stash overlap by this much
 export const STASH_SIDE_MARGIN_PX = 24;
 // Experimental: minimizing a mosaic window parks it in the strip instead of hiding it.
