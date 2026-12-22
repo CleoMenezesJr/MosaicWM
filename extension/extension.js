@@ -708,59 +708,44 @@ export default class WindowMosaicExtension extends Extension {
     // window would pop from strip size to full slot size at the start of the trip (and back at
     // the end). Its slot runs from the strip size to the full one with the overview state instead.
     _shrinkStashedSlots(layout, slots) {
-        const stashed = this._stashedSlotsOf(slots);
-        for (const child of layout._mosaicStashedSlots?.keys() ?? []) {
-            if (!stashed.has(child)) child.rotation_angle_z = 0;
-        }
-        layout._mosaicStashedSlots = stashed;
         const adjustment = layout._stateAdjustment;
-        if (stashed.size === 0 || !adjustment) return slots;
-
-        const scaled = () => {
-            const t = adjustment.value;
-            return slot => {
-                const base = layout._mosaicStashedSlots.get(slot[4]);
-                if (!base) return slot;
-                const [x, y, w, h, child] = base;
-                // Slots are in the units of the box they were laid out in, which the exit keeps
-                // frozen at overview size while the container grows back; the shell's floor is
-                // then slot × box/slotsBox against bbox × box/workarea, so the box cancels out.
-                const k = layout._windowSlotsBox ? layout._windowSlotsBox.get_width() / layout._workarea.width : 1;
-                const { width: bw, height: bh } = child.boundingBox;
-                const sw = lerp(bw * k, w, t), sh = lerp(bh * k, h, t);
-                return [x + (w - sw) / 2, y + (h - sh) / 2, sw, sh, child];
-            };
-        };
-        // The preview is a clone, which draws without the window's tilt; the tilt is blended here too
-        // or it snaps on when the real actor shows up at the end of the exit.
-        const tilt = () => {
-            const angle = lerp(constants.STASH_TILT_DEG, 0, adjustment.value);
-            for (const child of layout._mosaicStashedSlots.keys()) {
-                child.set_pivot_point(0, 0);
-                child.rotation_angle_z = angle;
-            }
-        };
+        if (!adjustment) return slots;
+        layout._mosaicStashedSlots = new Map();
         if (!layout._mosaicStashBlendConnected) {
             layout._mosaicStashBlendConnected = true;
             adjustment.connectObject('notify::value', () => {
-                if (!layout._mosaicStashedSlots?.size) return;
-                tilt();
                 if (layout._windowSlots)
-                    layout._windowSlots = layout._windowSlots.map(scaled());
+                    layout._windowSlots = this._blendStashedSlots(layout, layout._windowSlots);
             }, layout);
         }
-        tilt();
-        return slots.map(scaled());
+        return this._blendStashedSlots(layout, slots);
     }
 
-    _stashedSlotsOf(slots) {
-        const stashed = new Map();
-        for (const slot of slots) {
-            const mw = slot[4].metaWindow;
-            if (mw && this.transientManager?.isStashed(mw))
-                stashed.set(slot[4], [...slot]);
-        }
-        return stashed;
+    // Picking a window can bring one out of the strip and send another in while the overview is
+    // already leaving, with its slots frozen, so who is stashed is asked again on every step.
+    _blendStashedSlots(layout, slots) {
+        const full = layout._mosaicStashedSlots;
+        const t = layout._stateAdjustment.value;
+        // Slots are in the units of the box they were laid out in, which the exit keeps
+        // frozen at overview size while the container grows back; the shell's floor is
+        // then slot × box/slotsBox against bbox × box/workarea, so the box cancels out.
+        const k = layout._windowSlotsBox ? layout._windowSlotsBox.get_width() / layout._workarea.width : 1;
+        return slots.map(slot => {
+            const child = slot[4];
+            const stashed = !!child.metaWindow && !!this.transientManager?.isStashed(child.metaWindow);
+            if (stashed) {
+                if (!full.has(child)) full.set(child, [...slot]);
+                child.set_pivot_point(0, 0);
+            }
+            // The preview is a clone, which draws without the window's tilt; the tilt is blended here
+            // too or it snaps on when the real actor shows up at the end of the exit.
+            child.rotation_angle_z = stashed ? lerp(constants.STASH_TILT_DEG, 0, t) : 0;
+            if (!full.has(child)) return slot;
+            const [x, y, w, h] = full.get(child);
+            const { width: bw, height: bh } = child.boundingBox;
+            const sw = lerp(bw * k, w, t), sh = lerp(bh * k, h, t);
+            return [x + (w - sw) / 2, y + (h - sh) / 2, sw, sh, child];
+        });
     }
 
     _hasFloatingOverviewWindow(sortedWindows) {
