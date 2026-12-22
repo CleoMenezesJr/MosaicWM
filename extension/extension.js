@@ -478,9 +478,13 @@ export default class WindowMosaicExtension extends Extension {
         });
         this._injectionManager.overrideMethod(Main.wm, '_shouldAnimateActor', originalMethod => {
             return function (actor, types) {
-                if (this._skippedActors?.has(actor) && extension.windowHandler.yieldEntranceIfTransient(actor.meta_window))
-                    this._skippedActors.delete(actor);
-                return originalMethod.call(this, actor, types);
+                const yielded = this._skippedActors?.has(actor) && extension.windowHandler.yieldEntranceIfTransient(actor.meta_window);
+                if (yielded) this._skippedActors.delete(actor);
+                const animates = originalMethod.call(this, actor, types);
+                // The shell plays no open effect under the overview, and the mosaic already gave
+                // up the entrance that would have faded the window in.
+                if (yielded && !animates) actor.opacity = 255;
+                return animates;
             };
         });
         this._injectionManager.overrideMethod(layoutProto, '_createBestLayout', originalMethod => {
