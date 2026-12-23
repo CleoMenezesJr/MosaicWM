@@ -516,12 +516,6 @@ export const WindowHandler = GObject.registerClass({
         this.enqueueWindowForEvaluation(window, workspace, monitor);
     }
 
-    // Deduped via closeRetileHandledAt since both close signals land here; whichever
-    // gets here first does the work, the other (often arriving much later behind
-    // afterAnimations) skips. No time expiry: a close never repeats, a DnD move clears
-    // the flag on re-enqueue, and an overflow move never claims at all since it never
-    // re-enqueues (a stale claim would block the retile at the window's real close).
-    // Options below capture real behavioral differences between the two callers, not duplication.
     // A workspace captured before a deferred retile can go stale by the time that
     // retile runs: GNOME's own dynamic-workspace pruning removes a workspace this same
     // window-close just emptied, reindexing everything and re-firing active-workspace-changed
@@ -532,32 +526,26 @@ export const WindowHandler = GObject.registerClass({
         return global.workspace_manager.get_active_workspace();
     }
 
-    _retileAfterWindowGone(removedWindow, workspace, monitor, options = {}) {
+    _retileAfterWindowGone(removedWindow, workspace, monitor) {
         this._ext.tilingManager.measureEvent('window-gone', () =>
-            this._retileAfterWindowGoneInner(removedWindow, workspace, monitor, options));
+            this._retileAfterWindowGoneInner(removedWindow, workspace, monitor));
     }
 
-    _retileAfterWindowGoneInner(removedWindow, workspace, monitor, options = {}) {
-        const opts = this._retileOptions(options);
-
+    // Both close signals land here, the second often much later behind afterAnimations, so the
+    // first one claims the close. A window that only moved keeps a workspace and must not claim:
+    // it can leave again, and the claim would swallow that retile.
+    _retileAfterWindowGoneInner(removedWindow, workspace, monitor) {
         if (WindowState.get(removedWindow, 'closeRetileHandledAt')) {
             Logger.log(`_retileAfterWindowGone: already handled for ${removedWindow.get_id()} - skipping duplicate`);
             return;
         }
-        if (!opts.wasMovedByOverflow)
+        if (!removedWindow.get_workspace())
             WindowState.set(removedWindow, 'closeRetileHandledAt', true);
 
         // Resettling because a window just left, so bounce it like an entrance.
         this.animationsManager.setMembershipChangeBounce(true);
         this._ext.tilingManager.retileWithAllocation(workspace, monitor, null, { keepOversized: true });
         this.animationsManager.setMembershipChangeBounce(false);
-    }
-
-    _retileOptions(options) {
-        return {
-            wasMovedByOverflow: false,
-            ...options,
-        };
     }
 
     onWindowDestroyed(window) {
@@ -610,9 +598,6 @@ export const WindowHandler = GObject.registerClass({
 
     enqueueWindowForEvaluation(window, workspace, monitor) {
         const windowId = window.get_id();
-        // A (re)considered window voids any earlier close-retile dedup claim; cleared
-        // before the dedupe returns below so a skipped re-enqueue still resets it.
-        WindowState.remove(window, 'closeRetileHandledAt');
         if (this._evaluationQueue.some(entry => entry.window.get_id() === windowId)) {
             Logger.log(`Skipping duplicate enqueue for window ${windowId}`);
             return;
@@ -1506,7 +1491,7 @@ export const WindowHandler = GObject.registerClass({
             Logger.log(`_windowRemoved: ${remainingWindows.length} remaining windows, wasOverflowMove=${wasMovedByOverflow}`);
 
             if (remainingWindows.length > 0) {
-                this._retileAfterWindowGone(window, WORKSPACE, MONITOR, { wasMovedByOverflow });
+                this._retileAfterWindowGone(window, WORKSPACE, MONITOR);
             } else {
                 const allRelatedWindows = this._ext.windowingManager.getMonitorWorkspaceWindows(WORKSPACE, MONITOR)
                     .filter(w => w.get_id() !== removedId);
