@@ -374,7 +374,13 @@ export default class WindowMosaicExtension extends Extension {
         });
         this._injectionManager.overrideMethod(Main.wm, '_shouldAnimateActor', originalMethod => {
             return function (actor, types) {
-                const yielded = this._skippedActors?.has(actor) && extension.windowHandler.yieldEntranceIfTransient(actor.meta_window);
+                const claimed = this._skippedActors?.has(actor);
+                // A client maximizing itself before its first map asks here for the size change. The
+                // map may then play no effect at all (Mutter skips it during a workspace switch), so
+                // neither the claim nor the skip can be spent on this call.
+                const isSizeChange = !types.includes(Meta.WindowType.DIALOG);
+                if (claimed && isSizeChange && !actor.mapped) return false;
+                const yielded = claimed && !isSizeChange && extension.windowHandler.yieldEntranceIfTransient(actor.meta_window);
                 if (yielded) this._skippedActors.delete(actor);
                 const animates = originalMethod.call(this, actor, types);
                 // The shell plays no open effect under the overview, and the mosaic already gave
