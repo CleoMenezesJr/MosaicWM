@@ -465,9 +465,11 @@ export const TransientManager = GObject.registerClass({
             if (this._focusIdleId) return;
             this._focusIdleId = this._ext._timeoutRegistry.addIdle(() => {
                 this._focusIdleId = 0;
-                // Override-redirect popups (menus, tooltips) aren't windows anyone switches to, and
-                // they carry no parent to tie them to the window that opened them.
-                if (!global.display.focus_window?.is_override_redirect()) this._onFocusChanged();
+                // Override-redirect popups (menus, tooltips) and clipboard helpers aren't windows anyone
+                // switches to, and they carry no parent to tie them to the window that opened them.
+                const focused = global.display.focus_window;
+                if (!focused?.is_override_redirect() && !this._ext.windowingManager.isHelperSized(focused))
+                    this._onFocusChanged();
                 return GLib.SOURCE_REMOVE;
             }, 'transientFocus');
         });

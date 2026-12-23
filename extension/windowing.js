@@ -371,17 +371,16 @@ export const WindowingManager = GObject.registerClass({
             return true;
         }
 
-        // 1×1 XWayland utility windows (clipboard helpers) must remain outside the layout;
-        // get_frame_rect on a disposed MetaWindow segfaults libmutter, so read it only while the
-        // window is living (dead windows keep prior semantics).
-        if (isWindowAlive(meta_window)) {
-            const frame = meta_window.get_frame_rect();
-            if (frame.width <= 1 && frame.height <= 1) {
-                return true;
-            }
-        }
+        return this.isHelperSized(meta_window);
+    }
 
-        return false;
+    // 1×1 utility windows (clipboard helpers) must remain outside the layout;
+    // get_frame_rect on a disposed MetaWindow segfaults libmutter, so read it only while the
+    // window is living (dead windows keep prior semantics).
+    isHelperSized(meta_window) {
+        if (!isWindowAlive(meta_window)) return false;
+        const frame = meta_window.get_frame_rect();
+        return frame.width <= 1 && frame.height <= 1;
     }
 
     isRelated(meta_window) {
