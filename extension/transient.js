@@ -275,7 +275,10 @@ class StashPresenter {
         this.hooks = hooks;
         this._order = [];
         this._items = new Map();
-        this._restackedId = global.display.connect('restacked', () => this._syncOverlayStacking());
+        this._restackedId = global.display.connect('restacked', () => {
+            this._raiseStrip();
+            this._syncOverlayStacking();
+        });
     }
 
     stashOrder(workspace, monitor) {
@@ -296,8 +299,7 @@ class StashPresenter {
         global.window_group.insert_child_above(item.overlay, actor);
         this._items.set(window, item);
         this._order.push(window);
-        // Stays above the mosaic so the strip isn't buried under a member reaching the screen edge.
-        window.make_above();
+        window.raise();
         this._layout(window.get_workspace(), window.get_monitor());
     }
 
@@ -311,7 +313,6 @@ class StashPresenter {
         this._order = this._order.filter(w => w !== window);
         const { workspace, monitor } = item;
         if (isWindowAlive(window)) {
-            if (window.is_above()) window.unmake_above();
             const actor = window.get_compositor_private();
             if (actor) this._releaseActor(item, actor, toRect, handOff);
         }
@@ -398,6 +399,32 @@ class StashPresenter {
                 item.animating = false;
             },
         });
+    }
+
+    // Keeps a member reaching the screen edge from burying the strip. make_above would too, but the
+    // frame is still mid-screen, and Mutter denies focus to a new window that an above one covers.
+    _raiseStrip() {
+        for (const workspace of new Set([...this._items.keys()].map(w => w.get_workspace()))) {
+            if (!isWorkspaceAlive(workspace)) continue;
+            const stacked = global.display.sort_windows_by_stacking(workspace.list_windows());
+            const strip = stacked.filter(w => this._items.has(w));
+            if (strip.length === 0) continue;
+            // A dialog always stacks over its parent, so raising for it would never settle.
+            const covering = stacked.slice(stacked.indexOf(strip[0])).findLast(w =>
+                !this._items.has(w) && w.get_layer() === strip[0].get_layer() &&
+                !strip.some(s => s.is_ancestor_of_transient(w)));
+            if (!covering) continue;
+            // raise() only reaches the actors a frame later, so they move now or the strip blinks.
+            let below = covering.get_compositor_private();
+            for (const window of strip) {
+                window.raise();
+                const actor = window.get_compositor_private();
+                const parent = actor?.get_parent();
+                if (!parent || parent !== below?.get_parent()) continue;
+                parent.set_child_above_sibling(actor, below);
+                below = actor;
+            }
+        }
     }
 
     _syncOverlayStacking() {
@@ -567,7 +594,7 @@ export const TransientManager = GObject.registerClass({
         const workspace = window.get_workspace();
         if (!workspace || !this._ext.isMosaicEnabledForWorkspace(workspace)) return false;
         const windowing = this._ext.windowingManager;
-        if (!windowing.isRelated(window) || this._userAbove(window) || windowing.isMaximizedOrFullscreen(window))
+        if (!windowing.isRelated(window) || window.is_above() || windowing.isMaximizedOrFullscreen(window))
             return false;
 
         Logger.log(`[TRANSIENT] park ${window.get_id()} instead of minimizing`);
@@ -579,11 +606,6 @@ export const TransientManager = GObject.registerClass({
             this.add(window, { foreground: false });
         this._records.get(window).parked = true;
         return true;
-    }
-
-    // The strip keeps its windows above, so only an above we didn't set means always-on-top.
-    _userAbove(window) {
-        return window.is_above() && this._records.get(window)?.state !== STASHED;
     }
 
     // Deferred to idle so the tile pass that freed the space finishes before the next one starts.
