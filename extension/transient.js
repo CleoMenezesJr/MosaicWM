@@ -429,10 +429,12 @@ export const TransientManager = GObject.registerClass({
             dragEnd: window => this._finishDwell(window),
         });
         this._dwell = null;
+        this._focusUnderGrab = null;
         this._focusIdleId = 0;
         // An X11 client handing focus to a popup goes through no focus first, in the same dispatch;
         // read only where focus lands or that empty step stashes the window the popup belongs to.
         this._focusId = global.display.connect('notify::focus-window', () => {
+            this._noteFocusUnderGrab();
             if (this._focusIdleId) return;
             this._focusIdleId = this._ext._timeoutRegistry.addIdle(() => {
                 this._focusIdleId = 0;
@@ -453,13 +455,13 @@ export const TransientManager = GObject.registerClass({
         ];
         // Mutter drops our moves while the overview is up and takes them again from 'hiding'.
         this._overviewHidingId = Main.overview.connect('hiding', () => {
-            this._focusBeforeHide = global.display.focus_window;
             this._flushRejoinQueue();
         });
-        // 'hidden' fires before the overview drops its grab, and the stale focus comes with the drop,
-        // so the window to keep is forgotten once the stage is free (after mutter's own handler).
+        // Mutter delivers its queued focus from its own handler of this signal, which runs first.
         this._grabbedId = global.stage.connect('notify::is-grabbed', () => {
-            if (!global.stage.is_grabbed && !Main.overview.visible) this._focusBeforeHide = null;
+            if (global.stage.is_grabbed) return;
+            this._undoStaleGrabFocus();
+            this._focusUnderGrab = null;
         });
     }
 
@@ -797,21 +799,28 @@ export const TransientManager = GObject.registerClass({
         WindowState.remove(window, TRANSIENT_FLOAT_RECT);
     }
 
-    // Mutter queues the last window that mapped during the overview's grab and focuses it when
-    // the grab ends, even if windows opened after it took focus since. Nobody can click while
-    // the overview is leaving, so any other focus here is that stale queue.
-    _undoStaleGrabFocus(focused) {
-        const before = this._focusBeforeHide;
-        if (!before || !focused || focused === before || !isWindowAlive(before)) return false;
-        if (before.get_workspace() !== global.workspace_manager.get_active_workspace()) return false;
-        Logger.log(`[TRANSIENT] focus ${focused.get_id()} while leaving the overview is stale; back to ${before.get_id()}`);
-        before.focus(global.get_current_time());
-        return true;
+    _noteFocusUnderGrab() {
+        const window = global.display.focus_window;
+        if (!window || !global.stage.is_grabbed) return;
+        const newest = Math.max(...global.display.list_all_windows().map(w => w.get_stable_sequence()));
+        this._focusUnderGrab = { window, newest };
+    }
+
+    // Mutter queues the last window that mapped during a stage grab (the overview's) and focuses
+    // it when the grab ends, even if another window took focus since. One that opened after that
+    // focus is no leftover: it is what the user just launched.
+    _undoStaleGrabFocus() {
+        const focused = global.display.focus_window;
+        const { window: chosen, newest } = this._focusUnderGrab ?? {};
+        if (!chosen || !focused || focused === chosen || !isWindowAlive(chosen)) return;
+        if (focused.get_stable_sequence() > newest) return;
+        if (chosen.get_workspace() !== global.workspace_manager.get_active_workspace()) return;
+        Logger.log(`[TRANSIENT] focus ${focused.get_id()} queued behind the grab is stale; back to ${chosen.get_id()}`);
+        chosen.focus(global.get_current_time());
     }
 
     _onFocusChanged() {
         const focused = global.display.focus_window;
-        if (this._undoStaleGrabFocus(focused)) return;
         const focusedId = focused?.get_id() ?? null;
         const byId = new Map([...this._records.keys()].map(w => [w.get_id(), w]));
         const ids = new Set(byId.keys());
@@ -874,7 +883,7 @@ export const TransientManager = GObject.registerClass({
         this._displayIds = [];
         Main.overview.disconnect(this._overviewHidingId);
         global.stage.disconnect(this._grabbedId);
-        this._focusBeforeHide = null;
+        this._focusUnderGrab = null;
         for (const { sourceId } of this._rejoinQueued.values()) {
             if (sourceId) this._ext._timeoutRegistry?.remove(sourceId);
         }
