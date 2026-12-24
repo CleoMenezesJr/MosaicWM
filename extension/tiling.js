@@ -2597,7 +2597,8 @@ export const TilingManager = GObject.registerClass({
         for (;;) {
             const members = this._eligibleTileWindows(workspace, monitor, null, false)
                 .filter(w => !out.has(w) && !edgeTiled.has(w) && isWindowAlive(w));
-            if (members.length <= 1) break;
+            // No eviction makes room beside a maximized window, so the loop would empty the workspace.
+            if (members.length <= 1 || this._hasMaximizedWindow(members)) break;
             const without = out.size > 0 ? out : null;
             if (!this.retileWithAllocation(workspace, monitor, window, { dryRun: true, keepOversized: true, without }).overflow) break;
             const victim = this._latestArrival(members, window);
@@ -2955,7 +2956,8 @@ export const TilingManager = GObject.registerClass({
         const working_info = this._getWorkingInfo(workspace, reference_meta_window, _monitor, excludeFromTiling);
         if (!working_info) {
             this._unlockWorkspaceEarlyReturn(workspace);
-            return { done: true, result: { overflow: false, layout: null } };
+            const overflow = dryRun && this._blockedBySacred(workspace, _monitor, reference_meta_window);
+            return { done: true, result: { overflow, layout: null } };
         }
         let meta_windows = working_info.meta_windows;
         const windows = working_info.windows;
@@ -3510,6 +3512,15 @@ export const TilingManager = GObject.registerClass({
         return metaWindows.some(w =>
             !(w === reference && this._allocationOpts.overrideSize) &&
             this._windowingManager.isMaximizedOrFullscreen(w));
+    }
+
+    // Whether a normal window is being probed against another one that is maximized. A sacred
+    // reference is left out: it gets isolated, not turned into a transient.
+    _blockedBySacred(workspace, monitor, reference) {
+        if (!reference) return false;
+        const isSacred = w => this._windowingManager.isMaximizedOrFullscreen(w);
+        if (isSacred(reference) && !this._allocationOpts.overrideSize) return false;
+        return this._eligibleTileWindows(workspace, monitor, null, false).some(w => w !== reference && isSacred(w));
     }
 
     // A dry run keeps its own slot: when an arrival doesn't get in, the layout on screen is still the
