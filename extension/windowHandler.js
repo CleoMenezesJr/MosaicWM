@@ -5,6 +5,7 @@
 import GLib from 'gi://GLib';
 import Clutter from 'gi://Clutter';
 import GObject from 'gi://GObject';
+import Meta from 'gi://Meta';
 import Shell from 'gi://Shell';
 
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
@@ -714,10 +715,32 @@ export const WindowHandler = GObject.registerClass({
     // behind a stage grab or denied it, and every producer of an arrival runs before that.
     _watchFocusVerdict(window) {
         const watch = { ids: [], timeoutId: 0, waiter: null };
-        watch.ids.push(window.connect('shown', () =>
-            this._settleFocusVerdict(window, this._readFocusVerdict(window))));
+        watch.ids.push(window.connect('shown', () => {
+            this._openChildInside(window);
+            this._settleFocusVerdict(window, this._readFocusVerdict(window));
+        }));
         watch.ids.push(window.connect('unmanaged', () => this._settleFocusVerdict(window, null)));
         this._focusVerdictWatches.set(window, watch);
+    }
+
+    // Mutter stops requiring a window to be fully on screen after constraining it at 0x0, before its
+    // first buffer, so a dialog centred on a parent near an edge opens partly outside. Only the
+    // opening is corrected; where the user puts it afterwards is theirs.
+    _openChildInside(win) {
+        // Popups and menus also have a parent, but the client positions those itself.
+        const types = [Meta.WindowType.NORMAL, Meta.WindowType.DIALOG, Meta.WindowType.MODAL_DIALOG, Meta.WindowType.UTILITY];
+        if (win.is_override_redirect() || win.get_transient_for() === null || !types.includes(win.get_window_type())) return;
+        if (this.windowingManager.isMaximizedOrFullscreen(win)) return;
+        const frame = win.get_frame_rect();
+        const area = win.get_work_area_current_monitor();
+        if (area.contains_rect(frame)) return;
+
+        const width = Math.min(frame.width, area.width);
+        const height = Math.min(frame.height, area.height);
+        const x = Math.max(area.x, Math.min(frame.x, area.x + area.width - width));
+        const y = Math.max(area.y, Math.min(frame.y, area.y + area.height - height));
+        Logger.log(`Child window ${win.get_id()} opens at (${frame.x},${frame.y}) ${frame.width}x${frame.height}, partly off the work area; moving to (${x},${y}) ${width}x${height}`);
+        win.move_resize_frame(false, x, y, width, height);
     }
 
     _settleFocusVerdict(window, verdict) {
