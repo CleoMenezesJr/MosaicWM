@@ -1104,7 +1104,7 @@ export const ResizeHandler = GObject.registerClass({
 
         if (!canFit) {
             Logger.log(`[SACRED-STAY] handleUnmaximizeUndo: Window ${windowId} unable to fit even with Smart Resize - staying in current workspace`);
-            this.tilingManager.tileWorkspaceWindows(currentWorkspace, window, monitor);
+            this._undoOnSameWorkspace(window, currentWorkspace, monitor, preMaxSize);
             return;
         }
 
@@ -1112,19 +1112,25 @@ export const ResizeHandler = GObject.registerClass({
     }
 
     _undoOnSameWorkspace(window, currentWorkspace, monitor, preMaxSize) {
-        Logger.log(`handleUnmaximizeUndo: Window ${window.get_id()} unmaximized on SAME workspace - tiling immediately`);
+        Logger.log(`handleUnmaximizeUndo: Window ${window.get_id()} unmaximized in place`);
         WindowState.set(window, 'unmaximizing', true);
         if (preMaxSize) {
             WindowState.set(window, 'targetRestoredSize', preMaxSize);
         }
 
-        this.tilingManager.tileWorkspaceWindows(currentWorkspace, window, monitor, true);
+        // Until the client acks, Mutter still has the pre-maximize position queued and would put
+        // the window back there over the slot.
+        this._whenSizeLands(window, () => {
+            if (!isWindowAlive(window)) return;
+            this._timeoutRegistry.add(constants.RESIZE_SETTLE_DELAY_MS + 100, () => {
+                WindowState.remove(window, 'unmaximizing');
+                WindowState.remove(window, 'targetRestoredSize');
+                return GLib.SOURCE_REMOVE;
+            }, 'resizeHandler_settleUnmaximizeSame');
 
-        this._timeoutRegistry.add(constants.RESIZE_SETTLE_DELAY_MS + 100, () => {
-            WindowState.remove(window, 'unmaximizing');
-            WindowState.remove(window, 'targetRestoredSize');
-            return GLib.SOURCE_REMOVE;
-        }, 'resizeHandler_settleUnmaximizeSame');
+            if (this.windowingManager.isMaximizedOrFullscreen(window) || window.get_workspace() !== currentWorkspace) return;
+            this.tilingManager.tileWorkspaceWindows(currentWorkspace, window, monitor, true);
+        }, constants.SACRED_RETURN_CONFIRM_MAX_MS);
     }
 
     // The window is still on the sacred workspace, so the target's allocation has to be probed
