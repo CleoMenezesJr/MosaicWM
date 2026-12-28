@@ -589,7 +589,7 @@ export const WindowHandler = GObject.registerClass({
 
             if (managedWindows.length === 0) {
                 // Skip if overflow is in progress; window is being moved and will arrive soon
-                if (this._overflowInProgress) {
+                if (this._ext._overflowInProgress) {
                     Logger.log('Workspace is empty but overflow in progress; skipping navigation');
                     return;
                 }
