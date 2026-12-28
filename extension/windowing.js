@@ -13,7 +13,7 @@ import { isSwitchAnimating } from './workspaceSwitch.js';
 import { TileZone, ZONE_SIDE, SIDE_ZONES } from './constants.js';
 import * as WindowState from './windowState.js';
 import { moveWindowToWorkspace } from './workspaceMove.js';
-import { isWindowAlive } from './liveness.js';
+import { isWindowAlive, isWorkspaceAlive } from './liveness.js';
 import { MosaicConstraints } from './mosaicConstraint.js';
 
 const BLACKLISTED_WM_CLASSES = [
@@ -205,7 +205,16 @@ export const WindowingManager = GObject.registerClass({
         return targetWorkspace;
     }
 
+    // Everyone waiting on an overflow (entrances, the arrival queue) stays blocked until it ends, so
+    // the end has to be reported even when the move fails halfway.
     moveOversizedWindow(window, options = { switchFocus: true }) {
+        return this._moveOversizedWindow(window, options).finally(() => {
+            WindowState.remove(window, 'movedByOverflow');
+            this._overflowEndCallback?.();
+        });
+    }
+
+    _moveOversizedWindow(window, options) {
         return new Promise(resolve => {
             const workspaceManager = global.workspace_manager;
             const monitor = window.get_monitor();
@@ -247,8 +256,7 @@ export const WindowingManager = GObject.registerClass({
             // or the arrival pass initiated it; unmaximize only reads this record.
             if (isSacred && !WindowState.get(window, 'maximizedUndoInfo')) {
                 WindowState.set(window, 'maximizedUndoInfo', {
-                    originalWorkspace: currentIndex,
-                    currentWorkspace: target_workspace.index(),
+                    originalWorkspace: window.get_workspace(),
                     monitor,
                     preMaxSize: WindowState.get(window, 'preferredSize') || WindowState.get(window, 'openingSize'),
                 });
@@ -260,90 +268,83 @@ export const WindowingManager = GObject.registerClass({
             moveWindowToWorkspace(window, target_workspace, 'overflow');
 
             this._timeoutRegistry.addIdle(() => {
-                const workspaceIndex = target_workspace.index();
-                if (workspaceIndex < 0 || workspaceIndex >= workspaceManager.get_n_workspaces()) {
-                    Logger.warn(`Workspace no longer valid: ${workspaceIndex}`);
-                    resolve(target_workspace);
-                    return GLib.SOURCE_REMOVE;
-                }
-
-                // A switch already animating is the user navigating; follow only once it's done,
-                // and only if they stayed. Otherwise switch now, so the slide runs alongside
-                // the maximize instead of after it.
-                const followToTarget = () => {
-                    const stillOnOrigin = global.workspace_manager.get_active_workspace() === previous_workspace;
-                    if (stillOnOrigin && switchFocusRequested) {
-                        target_workspace.activate(global.get_current_time());
-                        this.showWorkspaceSwitcher(target_workspace, monitor);
-                    }
-                };
-                if (isSwitchAnimating())
-                    afterWorkspaceSwitch(followToTarget, this._timeoutRegistry);
-                else
-                    followToTarget();
-
-                if (this._tilingManager) {
-                    Logger.log('moveOversizedWindow: workspace switch done, retiling immediately and then waiting for animations');
-
-                    if (previous_workspace.index() !== target_workspace.index()) {
-                        this._tilingManager.tileWorkspaceWindows(previous_workspace, null, monitor);
-                    }
-
-                    // Tile target workspace IMMEDIATELY to avert "leap to 0,0"
-                    this._tilingManager.tileWorkspaceWindows(target_workspace, null, monitor);
-
-                    afterWorkspaceSwitch(() => {
-                        try {
-                            this._tilingManager.tileWorkspaceWindows(target_workspace, null, monitor);
-
-                            this._timeoutRegistry.addIdle(() => {
-                                try {
-                                    if (!isWindowAlive(window)) {
-                                        return;
-                                    }
-                                    const finalFrame = window.get_frame_rect();
-                                    const workArea = target_workspace.get_work_area_for_monitor(monitor);
-                                    const expectedX = Math.floor((workArea.width - finalFrame.width) / 2) + workArea.x;
-                                    const expectedY = Math.floor((workArea.height - finalFrame.height) / 2) + workArea.y;
-                                    const positionError = Math.abs(finalFrame.x - expectedX) + Math.abs(finalFrame.y - expectedY);
-
-                                    if (positionError > 10) {
-                                        Logger.log(`moveOversizedWindow: window mispositioned by ${positionError}px, retiling`);
-                                        this._tilingManager.tileWorkspaceWindows(target_workspace, null, monitor);
-                                    }
-                                } finally {
-                                    WindowState.remove(window, 'movedByOverflow');
-
-                                    if (this._overflowEndCallback) {
-                                        this._overflowEndCallback();
-                                    }
-                                    resolve(target_workspace);
-                                }
-                                return GLib.SOURCE_REMOVE;
-                            }, 'windowing_positionCheck', GLib.PRIORITY_DEFAULT_IDLE);
-                        } catch (e) {
-                            Logger.error(`Error during moveOversizedWindow retiling: ${e}`);
-
-                            WindowState.remove(window, 'movedByOverflow');
-
-                            if (this._overflowEndCallback) {
-                                this._overflowEndCallback();
-                            }
-                            resolve(target_workspace);
-                        }
-                    }, this._timeoutRegistry);
-                } else {
-                    WindowState.remove(window, 'movedByOverflow');
-
-                    if (this._overflowEndCallback) {
-                        this._overflowEndCallback();
-                    }
+                try {
+                    this._settleOverflowMove(window, previous_workspace, target_workspace, monitor, switchFocusRequested, resolve);
+                } catch (e) {
+                    Logger.error(`Error settling an overflow move: ${e}`);
                     resolve(target_workspace);
                 }
-
                 return GLib.SOURCE_REMOVE;
             });
         });
+    }
+
+    _settleOverflowMove(window, previous_workspace, target_workspace, monitor, switchFocusRequested, resolve) {
+        if (!isWorkspaceAlive(target_workspace)) {
+            Logger.warn('Overflow target workspace is gone');
+            resolve(target_workspace);
+            return;
+        }
+
+        // A switch already animating is the user navigating; follow only once it's done,
+        // and only if they stayed. Otherwise switch now, so the slide runs alongside
+        // the maximize instead of after it.
+        const followToTarget = () => {
+            const stillOnOrigin = global.workspace_manager.get_active_workspace() === previous_workspace;
+            if (stillOnOrigin && switchFocusRequested) {
+                target_workspace.activate(global.get_current_time());
+                this.showWorkspaceSwitcher(target_workspace, monitor);
+            }
+        };
+        if (isSwitchAnimating())
+            afterWorkspaceSwitch(followToTarget, this._timeoutRegistry);
+        else
+            followToTarget();
+
+        if (!this._tilingManager) {
+            resolve(target_workspace);
+            return;
+        }
+
+        Logger.log('moveOversizedWindow: workspace switch done, retiling immediately and then waiting for animations');
+
+        if (previous_workspace !== target_workspace)
+            this._tilingManager.tileWorkspaceWindows(previous_workspace, null, monitor);
+
+        // Tile target workspace IMMEDIATELY to avert "leap to 0,0"
+        this._tilingManager.tileWorkspaceWindows(target_workspace, null, monitor);
+
+        afterWorkspaceSwitch(() => {
+            try {
+                this._tilingManager.tileWorkspaceWindows(target_workspace, null, monitor);
+
+                this._timeoutRegistry.addIdle(() => {
+                    try {
+                        this._retileIfMispositioned(window, target_workspace, monitor);
+                    } finally {
+                        resolve(target_workspace);
+                    }
+                    return GLib.SOURCE_REMOVE;
+                }, 'windowing_positionCheck', GLib.PRIORITY_DEFAULT_IDLE);
+            } catch (e) {
+                Logger.error(`Error during moveOversizedWindow retiling: ${e}`);
+                resolve(target_workspace);
+            }
+        }, this._timeoutRegistry);
+    }
+
+    _retileIfMispositioned(window, workspace, monitor) {
+        if (!isWindowAlive(window)) return;
+        const finalFrame = window.get_frame_rect();
+        const workArea = workspace.get_work_area_for_monitor(monitor);
+        const expectedX = Math.floor((workArea.width - finalFrame.width) / 2) + workArea.x;
+        const expectedY = Math.floor((workArea.height - finalFrame.height) / 2) + workArea.y;
+        const positionError = Math.abs(finalFrame.x - expectedX) + Math.abs(finalFrame.y - expectedY);
+
+        if (positionError > 10) {
+            Logger.log(`moveOversizedWindow: window mispositioned by ${positionError}px, retiling`);
+            this._tilingManager.tileWorkspaceWindows(workspace, null, monitor);
+        }
     }
 
     // Exclusion reasons pre-existing before the window has any geometry; early callers (entrance

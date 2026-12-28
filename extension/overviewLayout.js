@@ -14,11 +14,6 @@ function metaWindowOf(clone) {
 }
 
 export class MosaicLayoutStrategy extends Workspace.LayoutStrategy {
-    constructor(props) {
-        super(props);
-        this._calculating = false;
-    }
-
     computeLayout(windows, _params) {
         return { windows };
     }

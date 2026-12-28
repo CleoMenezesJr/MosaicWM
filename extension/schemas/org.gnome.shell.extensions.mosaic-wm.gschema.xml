@@ -57,5 +57,10 @@
       <summary>Hint for a window that opens over the mosaic (experimental)</summary>
       <description>How a window that doesn't fit and opens in front of the mosaic shows that the windows under it are still there: outline them, fade the new window, frost it, or nothing</description>
     </key>
+    <key name="overridden-settings" type="a{s(mvv)}">
+      <default>{}</default>
+      <summary>Original values of overridden settings</summary>
+      <description>What GNOME's own settings held before the extension changed them, restored when it is disabled</description>
+    </key>
   </schema>
 </schemalist>
