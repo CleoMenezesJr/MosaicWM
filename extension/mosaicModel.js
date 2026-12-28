@@ -53,8 +53,6 @@ export const MosaicModel = {
         if (id !== undefined) _store.removeWindow(id);
     },
 
-    forgetById(id) { _store.removeWindow(id); },
-
     clear() { _store.clear(); },
 };
 

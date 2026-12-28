@@ -42,7 +42,6 @@ export const AnimationsManager = GObject.registerClass({
         this._justEndedDrag = false;
         this._resizingWindowId = null;
         this._timeoutRegistry = null;
-        this._isOverviewActive = false;
         // Toggled by setMembershipChangeBounce around a close-triggered retile pass.
         this._membershipChangeBounce = false;
     }
@@ -129,10 +128,6 @@ export const AnimationsManager = GObject.registerClass({
         if (this._animatingWindows.size === 0) {
             this.emit('animations-completed');
         }
-    }
-
-    setOverviewActive(active) {
-        this._isOverviewActive = active;
     }
 
     setDragging(dragging) {
@@ -362,7 +357,6 @@ export const AnimationsManager = GObject.registerClass({
         this._clearMosaicResizingSoon(window);
         WindowState.remove(window, 'pendingFirstPlacement');
         WindowState.remove(window, 'entranceIntroduced');
-        WindowState.remove(window, 'overviewArrival');
         this._checkAllAnimationsComplete();
         Logger.log(`[ANIM-DIAG] settled overview arrival for ${window.get_id()}`);
     }

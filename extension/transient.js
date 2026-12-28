@@ -166,15 +166,43 @@ const StashOverlay = GObject.registerClass({
         this.connect('button-press-event', (_a, event) => this._onPress(event));
         this.connect('motion-event', (_a, event) => this._onMotion(event));
         this.connect('button-release-event', () => this._onRelease());
+        // Clutter doesn't turn touches into button events for an actor.
+        this.connect('touch-event', (_a, event) => this._onTouch(event));
         this.connect('destroy', () => this._endPress());
     }
 
     _onPress(event) {
         if (event.get_button() !== Clutter.BUTTON_PRIMARY) return Clutter.EVENT_PROPAGATE;
-        const [x, y] = event.get_coords();
-        this._press = { x, y, dragging: false };
-        this._grab = global.stage.grab(this);
+        this._startPress(event);
         return Clutter.EVENT_STOP;
+    }
+
+    _startPress(event, slot = null) {
+        if (this._press) return;
+        const [x, y] = event.get_coords();
+        this._press = { x, y, slot, dragging: false };
+        this._grab = global.stage.grab(this);
+    }
+
+    _onTouch(event) {
+        const type = event.type();
+        const slot = event.get_event_sequence().get_slot();
+        if (type === Clutter.EventType.TOUCH_BEGIN) this._startPress(event, slot);
+        // The grab brings every other finger here too.
+        else if (this._press?.slot !== slot) return Clutter.EVENT_STOP;
+        else if (type === Clutter.EventType.TOUCH_UPDATE) this._onMotion(event);
+        else if (type === Clutter.EventType.TOUCH_END) this._onRelease();
+        else this._cancelPress();
+        return Clutter.EVENT_STOP;
+    }
+
+    // Leaving every member first drops the swap a drag may already be offering.
+    _cancelPress() {
+        if (this._press.dragging) {
+            this._presenter.hooks.dragMotion(this._window, null);
+            this._presenter.hooks.dragEnd(this._window);
+        }
+        this._endPress();
     }
 
     _onMotion(event) {
@@ -482,8 +510,9 @@ export const TransientManager = GObject.registerClass({
             global.display.connect('grab-op-begin', (_d, window, op) => this._onGrabBegin(window, op)),
             global.display.connect('grab-op-end', () => this._onGrabEnd()),
         ];
-        // Mutter drops our moves while the overview is up and takes them again from 'hiding'.
-        this._overviewHidingId = Main.overview.connect('hiding', () => {
+        // Not on 'hiding': the overview still counts as visible through its exit, and a rejoin tried
+        // then only queues itself again.
+        this._overviewHiddenId = Main.overview.connect('hidden', () => {
             this._flushRejoinQueue();
         });
         // Mutter delivers its queued focus from its own handler of this signal, which runs first.
@@ -864,8 +893,9 @@ export const TransientManager = GObject.registerClass({
     // Clicking the desktop leaves focus where it was, so the focus path alone never stashes. Focus
     // goes to the mosaic instead: stashing in place would keep typing going to a window in the strip.
     _onBackgroundPress(event) {
-        if (event.type() !== Clutter.EventType.BUTTON_PRESS || event.get_button() !== Clutter.BUTTON_PRIMARY)
-            return Clutter.EVENT_PROPAGATE;
+        const pressed = event.type() === Clutter.EventType.TOUCH_BEGIN ||
+            (event.type() === Clutter.EventType.BUTTON_PRESS && event.get_button() === Clutter.BUTTON_PRIMARY);
+        if (!pressed) return Clutter.EVENT_PROPAGATE;
         if (Main.overview.visible || !(global.stage.get_event_actor(event) instanceof Meta.BackgroundActor))
             return Clutter.EVENT_PROPAGATE;
         const [x, y] = event.get_coords();
@@ -905,7 +935,7 @@ export const TransientManager = GObject.registerClass({
         global.stage.disconnect(this._backgroundPressId);
         for (const id of this._displayIds) global.display.disconnect(id);
         this._displayIds = [];
-        Main.overview.disconnect(this._overviewHidingId);
+        Main.overview.disconnect(this._overviewHiddenId);
         global.stage.disconnect(this._grabbedId);
         this._focusUnderGrab = null;
         for (const { sourceId } of this._rejoinQueued.values()) {
