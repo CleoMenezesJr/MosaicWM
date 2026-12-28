@@ -1078,10 +1078,7 @@ export default class WindowMosaicExtension extends Extension {
             this._onOverviewHiddenId = 0;
         }
 
-        const allWindows = global.display.get_tab_list(Meta.TabList.NORMAL, null);
-        allWindows.forEach(w => {
-            if (this.windowHandler) this.windowHandler.disconnectWindowSignals(w);
-        });
+        this.windowHandler.disconnectAllWindowSignals();
 
         this._wmEventIds = [];
         this._displayEventIds = [];
