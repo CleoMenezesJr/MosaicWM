@@ -230,31 +230,12 @@ export const WindowingManager = GObject.registerClass({
 
             Logger.log(`moveOversizedWindow: origin=${currentIndex}`);
 
-            const isSacred = this.isMaximizedOrFullscreen(window);
-            const nextIndex = currentIndex + 1;
-            const totalWorkspaces = workspaceManager.get_n_workspaces();
-            let target_workspace = null;
-
-            // GNOME's dynamic workspaces may have no workspace at nextIndex yet
-            const nextWorkspace = nextIndex < totalWorkspaces ? workspaceManager.get_workspace_by_index(nextIndex) : null;
-
-            if (isSacred) {
-                Logger.log(`[PLACEMENT] Sacred window detected - targeting strictly WS-${nextIndex} for isolation`);
-                target_workspace = this.createOrReuseAdjacentWorkspace(workspaceManager.get_workspace_by_index(currentIndex));
-            } else {
-                Logger.log(`[PLACEMENT] Overflow window detected - targeting strictly WS-${nextIndex}`);
-                if (nextWorkspace && this._tilingManager && this._tilingManager.canFitWindow(window, nextWorkspace, monitor)) {
-                    Logger.log(`[PLACEMENT] Window fits in existing adjacent WS-${nextIndex}`);
-                    target_workspace = nextWorkspace;
-                } else {
-                    Logger.log(`[PLACEMENT] Adjacent WS-${nextIndex} is full or missing - creating new workspace`);
-                    target_workspace = this.createOrReuseAdjacentWorkspace(workspaceManager.get_workspace_by_index(currentIndex));
-                }
-            }
+            Logger.log(`[PLACEMENT] Sacred window detected - targeting strictly WS-${currentIndex + 1} for isolation`);
+            const target_workspace = this.createOrReuseAdjacentWorkspace(workspaceManager.get_workspace_by_index(currentIndex));
 
             // A sacred exile always leaves the undo data behind, whether the debounce
             // or the arrival pass initiated it; unmaximize only reads this record.
-            if (isSacred && !WindowState.get(window, 'maximizedUndoInfo')) {
+            if (!WindowState.get(window, 'maximizedUndoInfo')) {
                 WindowState.set(window, 'maximizedUndoInfo', {
                     originalWorkspace: window.get_workspace(),
                     monitor,
