@@ -417,6 +417,7 @@ export const DragHandler = GObject.registerClass({
             !skipTiling)
         {
             afterAnimations(this.animationsManager, () => {
+                if (!isWindowAlive(window)) return;
                 // Under workspaces-only-on-primary, a window on a secondary monitor owns no
                 // workspace,
                 // yet it appears in each workspace's list.

@@ -449,6 +449,7 @@ export const WindowHandler = GObject.registerClass({
             Logger.log(`Window ${windowId} became included; treating as new window arrival`);
 
             this._timeoutRegistry.add(constants.RETILE_DELAY_MS, () => {
+                if (!isWindowAlive(window) || this.windowingManager.isExcluded(window)) return GLib.SOURCE_REMOVE;
                 const workArea = this.edgeTilingManager.calculateRemainingSpace(workspace, monitor);
                 if (!workArea) {
                     Logger.log('WindowHandler: Skipped include - invalid workArea');
