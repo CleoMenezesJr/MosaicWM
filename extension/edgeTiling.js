@@ -45,9 +45,8 @@ export const EdgeTilingManager = GObject.registerClass({
         this._timeoutRegistry = registry;
     }
 
-    clearAllStates() {
-        const allWindows = global.display.get_tab_list(Meta.TabList.NORMAL, null);
-        for (const window of allWindows) {
+    clearStates(windows) {
+        for (const window of windows) {
             const signalId = WindowState.get(window, 'edgeResizeSignalId');
             if (signalId) {
                 try {
@@ -65,7 +64,7 @@ export const EdgeTilingManager = GObject.registerClass({
     }
 
     destroy() {
-        this.clearAllStates();
+        this.clearStates(global.get_window_actors().map(actor => actor.meta_window));
         this._animationsManager = null;
         this._tilingManager = null;
         this._windowingManager = null;
@@ -288,17 +287,6 @@ export const EdgeTilingManager = GObject.registerClass({
         });
     }
 
-    getWindowInZone(zone, workspace, monitor) {
-        const edgeTiledWindows = this.getEdgeTiledWindows(workspace, monitor);
-
-        for (const {window, zone: windowZone} of edgeTiledWindows) {
-            if (windowZone === zone) {
-                return window;
-            }
-        }
-        return null;
-    }
-
     calculateRemainingSpace(workspace, monitor) {
         if (!workspace || monitor === undefined || monitor === null || monitor < 0) {
             Logger.log(`calculateRemainingSpace: Invalid inputs (ws=${workspace}, mon=${monitor})`);
@@ -435,14 +423,14 @@ export const EdgeTilingManager = GObject.registerClass({
         if (state && state.zone && isQuarterZone(state.zone)) {
             Logger.log(`Quarter tile ${winId} being removed from zone ${state.zone}`);
 
-            const adjacentZone = this._getAdjacentQuarterZone(state.zone);
+            const adjacentZone = ZONE_VERTICAL_PAIR[state.zone];
             if (adjacentZone) {
-                const adjacentWindow = this._findWindowInZone(adjacentZone, window.get_workspace());
+                const adjacentWindow = this.getWindowInZone(adjacentZone, window.get_workspace(), window.get_monitor());
 
                 if (adjacentWindow) {
                     Logger.log(`Found adjacent quarter ${adjacentWindow.get_id()} in zone ${adjacentZone}, expanding to FULL`);
 
-                    const fullZone = this._getFullZoneFromQuarter(state.zone);
+                    const fullZone = SIDE_ZONES[ZONE_SIDE[state.zone]].full;
                     const workspace = window.get_workspace();
                     const monitor = window.get_monitor();
                     const workArea = workspace.get_work_area_for_monitor(monitor);
@@ -530,7 +518,7 @@ export const EdgeTilingManager = GObject.registerClass({
     _hasVerticalPair(window, zone) {
         const pair = ZONE_VERTICAL_PAIR[zone];
         if (!pair) return false;
-        return !!this._findWindowInZone(pair, window.get_workspace(), window.get_monitor());
+        return !!this.getWindowInZone(pair, window.get_workspace(), window.get_monitor());
     }
 
     // Can this window fill a zone by resizing? A max-size cap below the zone forbids it, so it
@@ -586,24 +574,6 @@ export const EdgeTilingManager = GObject.registerClass({
         return isQuarterZone(zone);
     }
 
-    _getAdjacentQuarterZone(zone) {
-        switch (zone) {
-            case TileZone.TOP_LEFT: return TileZone.BOTTOM_LEFT;
-            case TileZone.BOTTOM_LEFT: return TileZone.TOP_LEFT;
-            case TileZone.TOP_RIGHT: return TileZone.BOTTOM_RIGHT;
-            case TileZone.BOTTOM_RIGHT: return TileZone.TOP_RIGHT;
-            default: return null;
-        }
-    }
-
-    _getFullZoneFromQuarter(zone) {
-        if (zone === TileZone.TOP_LEFT || zone === TileZone.BOTTOM_LEFT) {
-            return TileZone.LEFT_FULL;
-        } else {
-            return TileZone.RIGHT_FULL;
-        }
-    }
-
     // A window sent away as sacred sits on its own workspace while its tiling remains on the
     // origin, where the windows it was tiled with still wait.
     _tilingWorkspace(window) {
@@ -611,11 +581,11 @@ export const EdgeTilingManager = GObject.registerClass({
         return isWorkspaceAlive(origin) ? origin : window.get_workspace();
     }
 
-    // monitor is optional; the drag callers already use one monitor's work area.
-    _findWindowInZone(zone, workspace, monitor = null) {
+    // Zones repeat per monitor, so a lookup without one can answer with a window on another screen.
+    getWindowInZone(zone, workspace, monitor) {
         const windows = workspace.list_windows();
         for (const win of windows) {
-            if (monitor !== null && win.get_monitor() !== monitor) continue;
+            if (win.get_monitor() !== monitor) continue;
             const state = WindowState.get(win, 'edgeTilingState');
             if (state && state.zone === zone) return win;
         }
@@ -992,17 +962,17 @@ export const EdgeTilingManager = GObject.registerClass({
     _expandAdjacentQuarterToFull(window, savedZone) {
         Logger.log(`Quarter tile ${window.get_id()} leaving zone ${savedZone}`);
 
-        const adjacentZone = this._getAdjacentQuarterZone(savedZone);
+        const adjacentZone = ZONE_VERTICAL_PAIR[savedZone];
         if (!adjacentZone) return;
 
         const workspace = this._tilingWorkspace(window);
         const monitor = window.get_monitor();
-        const adjacentWindow = this._findWindowInZone(adjacentZone, workspace, monitor);
+        const adjacentWindow = this.getWindowInZone(adjacentZone, workspace, monitor);
         if (!adjacentWindow) return;
 
         // The side comes from the supplied zone, because on the untile path our own state is
         // already gone and a readback would report RIGHT_FULL for a left quarter.
-        const fullZone = this._getFullZoneFromQuarter(savedZone);
+        const fullZone = SIDE_ZONES[ZONE_SIDE[savedZone]].full;
         const workArea = workspace.get_work_area_for_monitor(monitor);
         const fullRect = this.getZoneRect(fullZone, workArea, adjacentWindow);
         if (!fullRect) return;
@@ -1089,8 +1059,8 @@ export const EdgeTilingManager = GObject.registerClass({
         if (!workspace) return false;
         const monitor = returningWindow.get_monitor();
 
-        const fullZone = this._getFullZoneFromQuarter(zone);
-        if (!this._findWindowInZone(fullZone, workspace, monitor)) return false;
+        const fullZone = SIDE_ZONES[ZONE_SIDE[zone]].full;
+        if (!this.getWindowInZone(fullZone, workspace, monitor)) return false;
 
         Logger.log(`Re-splitting zone ${fullZone} to give ${returningWindow.get_id()} its quarter back`);
         return this.applyTile(returningWindow, zone, workspace.get_work_area_for_monitor(monitor), true);
@@ -1232,10 +1202,10 @@ export const EdgeTilingManager = GObject.registerClass({
         const monitor = window.get_monitor();
         const workArea = workspace.get_work_area_for_monitor(monitor);
 
-        const adjacentZone = this._getAdjacentQuarterZone(zone);
+        const adjacentZone = ZONE_VERTICAL_PAIR[zone];
         if (!adjacentZone) return;
 
-        const adjacentWindow = this._findWindowInZone(adjacentZone, workspace);
+        const adjacentWindow = this.getWindowInZone(adjacentZone, workspace, monitor);
         if (!adjacentWindow) return;
 
         const resizedFrame = window.get_frame_rect();
@@ -1437,7 +1407,8 @@ export const EdgeTilingManager = GObject.registerClass({
         let mosaicMinX = Infinity;
         let mosaicMaxX = 0;
         for (const w of mosaicWindows) {
-            const f = w.get_frame_rect();
+            // A miniature's frame stays full size wherever it was; only its region is what's drawn.
+            const f = WindowState.get(w, IS_MINIATURE) ? MosaicModel.geometryOf(w) : w.get_frame_rect();
             mosaicMinX = Math.min(mosaicMinX, f.x);
             mosaicMaxX = Math.max(mosaicMaxX, f.x + f.width);
         }
@@ -1483,10 +1454,10 @@ export const EdgeTilingManager = GObject.registerClass({
         const workspace = resizedWindow.get_workspace();
         const monitor = resizedWindow.get_monitor();
         const workArea = workspace.get_work_area_for_monitor(monitor);
-        const adjacentZone = this._getAdjacentQuarterZone(zone);
+        const adjacentZone = ZONE_VERTICAL_PAIR[zone];
         if (!adjacentZone) return;
 
-        const adjacentWindow = this._findWindowInZone(adjacentZone, workspace);
+        const adjacentWindow = this.getWindowInZone(adjacentZone, workspace, monitor);
         if (!adjacentWindow) return;
 
         const resizedFrame = resizedWindow.get_frame_rect();

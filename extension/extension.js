@@ -128,7 +128,7 @@ export default class WindowMosaicExtension extends Extension {
         }
 
         if (this.edgeTilingManager)
-            this.edgeTilingManager.clearAllStates();
+            this.edgeTilingManager.clearStates(workspace.list_windows());
 
         // A window still mid-entrance was hidden expecting a tile pass that now
         // won't come, so hand it back its visibility here.
