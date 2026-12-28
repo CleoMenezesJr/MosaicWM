@@ -255,10 +255,6 @@ export default class WindowMosaicExtension extends Extension {
         this._pendingOverviewHiddenCallbacks = [];
         this._workspaceManager = global.workspace_manager;
 
-        // SettingsOverrider already handles a stale override from a previous
-        // crash (it restores the schema default when the current value equals
-        // the override). Forcing the value here would clobber a user who
-        // legitimately disabled attach-modal-dialogs.
         this._mutterSettings = new Gio.Settings({ schema_id: 'org.gnome.mutter' });
 
         this.edgeTilingManager = new EdgeTilingManager();
@@ -322,7 +318,8 @@ export default class WindowMosaicExtension extends Extension {
             this._onSessionModeChanged.bind(this));
         this._syncIndicatorForSessionMode();
 
-        this._settingsOverrider = new SettingsOverrider();
+        this._settingsOverrider = new SettingsOverrider(
+            this.getSettings('org.gnome.shell.extensions.mosaic-wm'), this._keysTakenBeforeRecord());
 
         this._settingsOverrider.add(
             new Gio.Settings({ schema_id: 'org.gnome.mutter' }),
@@ -604,38 +601,33 @@ export default class WindowMosaicExtension extends Extension {
         this._dndLeaveId = this._dnd.connect('dnd-leave', this._onDndLeave.bind(this));
     }
 
+    // Builds that kept no record left our values behind at every logout, and they'd read as the
+    // person's own choice. All three together is our fingerprint.
+    _keysTakenBeforeRecord() {
+        const mutterKeybindings = new Gio.Settings({ schema_id: 'org.gnome.mutter.keybindings' });
+        return !this._mutterSettings.get_boolean('edge-tiling') &&
+            mutterKeybindings.get_strv('toggle-tiled-left').length === 0 &&
+            mutterKeybindings.get_strv('toggle-tiled-right').length === 0;
+    }
+
     // Take only our combo off GNOME's list. Clearing the key would take its other bindings
     // with it, and unmaximize also carries Alt+F5.
     _releaseBinding(settings, key, combo) {
-        const bindings = settings.get_strv(key);
-        const remaining = bindings.filter(binding => binding !== combo);
-        // Registered even when the combo is already gone, since that means a run took it and died
-        // before disable(); bailing out here is what leaves the key without it for good.
+        const remaining = settings.get_strv(key).filter(binding => binding !== combo);
+        // Even with the combo already gone, since the last session may have taken it.
         this._settingsOverrider.add(settings, key, new GLib.Variant('as', remaining));
     }
 
-    // Clear the stock GNOME shortcuts that collide with ours, but only when they still hold
-    // their default combo, so a user who rebound them keeps their choice.
     _overrideConflictingKeybindings() {
         const mutterKeybindings = new Gio.Settings({ schema_id: 'org.gnome.mutter.keybindings' });
-        const emptyArray = new GLib.Variant('as', []);
-
-        if (mutterKeybindings.get_strv('toggle-tiled-left').includes('<Super>Left')) {
-            this._settingsOverrider.add(mutterKeybindings, 'toggle-tiled-left', emptyArray);
-        }
-        if (mutterKeybindings.get_strv('toggle-tiled-right').includes('<Super>Right')) {
-            this._settingsOverrider.add(mutterKeybindings, 'toggle-tiled-right', emptyArray);
-        }
+        this._releaseBinding(mutterKeybindings, 'toggle-tiled-left', '<Super>Left');
+        this._releaseBinding(mutterKeybindings, 'toggle-tiled-right', '<Super>Right');
 
         const shellKeybindings = new Gio.Settings({ schema_id: 'org.gnome.shell.keybindings' });
         // Super+Alt+Up/Down is our swap-up/down default but also GNOME's stock
         // shift-overview-up/down, so clear GNOME's to keep the combo for recomposition.
-        if (shellKeybindings.get_strv('shift-overview-up').includes('<Super><Alt>Up')) {
-            this._settingsOverrider.add(shellKeybindings, 'shift-overview-up', emptyArray);
-        }
-        if (shellKeybindings.get_strv('shift-overview-down').includes('<Super><Alt>Down')) {
-            this._settingsOverrider.add(shellKeybindings, 'shift-overview-down', emptyArray);
-        }
+        this._releaseBinding(shellKeybindings, 'shift-overview-up', '<Super><Alt>Up');
+        this._releaseBinding(shellKeybindings, 'shift-overview-down', '<Super><Alt>Down');
 
         const wmKeybindings = new Gio.Settings({ schema_id: 'org.gnome.desktop.wm.keybindings' });
         this._releaseBinding(wmKeybindings, 'maximize', '<Super>Up');

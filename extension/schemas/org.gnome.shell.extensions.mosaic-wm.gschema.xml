@@ -41,5 +41,10 @@
       <summary>Swap window downward</summary>
       <description>Swap the active window with its lower neighbor (quarter tiles only)</description>
     </key>
+    <key name="overridden-settings" type="a{s(mvv)}">
+      <default>{}</default>
+      <summary>Original values of overridden settings</summary>
+      <description>What GNOME's own settings held before the extension changed them, restored when it is disabled</description>
+    </key>
   </schema>
 </schemalist>
