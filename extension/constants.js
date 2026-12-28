@@ -107,6 +107,7 @@ export const RESIZE_SETTLE_TILE_THROTTLE_MS = 30; // Spacing between settle-path
 export const EDGE_TILE_EXIT_SUPPRESSION_MS = RETILE_DELAY_MS + RESIZE_SETTLE_DELAY_MS; // Matches removeTile's targetRestoredSize bridge
 export const RESIZE_CLAMP_SETTLE_WINDOW_MS = 1500; // Window age below which a clamp is treated as the client still settling
 export const RESIZE_CLAMP_VERIFY_DELAY_MS = 400; // Quiet time after a deferred clamp before the frame is committed as real
+export const CONSTRAINT_REBALANCE_BURST_GAP_MS = 5000; // Longer than a clamp takes to be committed, so a loop still counts as one burst
 export const RESIZE_CLAMP_MAX_WAIT_MS = 3000; // A frame that hasn't moved at all by now is a client ignoring the resize, not a slow one
 export const PIN_OVERFLOW_GRACE_MS = 300; // Overflow must survive this long before a pinned shape is dropped for good
 export const ISRESIZING_FLAG_RESET_MS = 2;
