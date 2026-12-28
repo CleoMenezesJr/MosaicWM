@@ -1583,8 +1583,8 @@ export const WindowHandler = GObject.registerClass({
                         Logger.log('_windowRemoved: Workspace already destroyed, skipping navigation');
                         return GLib.SOURCE_REMOVE;
                     }
-                    if (wasMovedByOverflow) {
-                        Logger.log('_windowRemoved: Workspace empty but window was moved by overflow; skipping navigation');
+                    if (wasMovedByOverflow || this._ext._overflowInProgress) {
+                        Logger.log('_windowRemoved: Workspace empty but an overflow is moving windows; skipping navigation');
                     } else {
                         Logger.log('_windowRemoved: Workspace truly empty, navigating away');
                         this._ext.windowingManager.renavigate(WORKSPACE, global.workspace_manager.get_active_workspace() === WORKSPACE, this._ext._lastVisitedWorkspace, MONITOR);
