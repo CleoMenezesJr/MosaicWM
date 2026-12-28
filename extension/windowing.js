@@ -246,8 +246,7 @@ export const WindowingManager = GObject.registerClass({
             // or the arrival pass initiated it; unmaximize only reads this record.
             if (isSacred && !WindowState.get(window, 'maximizedUndoInfo')) {
                 WindowState.set(window, 'maximizedUndoInfo', {
-                    originalWorkspace: currentIndex,
-                    currentWorkspace: target_workspace.index(),
+                    originalWorkspace: window.get_workspace(),
                     monitor,
                     preMaxSize: WindowState.get(window, 'preferredSize') || WindowState.get(window, 'openingSize'),
                 });
