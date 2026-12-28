@@ -482,8 +482,9 @@ export const TransientManager = GObject.registerClass({
             global.display.connect('grab-op-begin', (_d, window, op) => this._onGrabBegin(window, op)),
             global.display.connect('grab-op-end', () => this._onGrabEnd()),
         ];
-        // Mutter drops our moves while the overview is up and takes them again from 'hiding'.
-        this._overviewHidingId = Main.overview.connect('hiding', () => {
+        // Not on 'hiding': the overview still counts as visible through its exit, and a rejoin tried
+        // then only queues itself again.
+        this._overviewHiddenId = Main.overview.connect('hidden', () => {
             this._flushRejoinQueue();
         });
         // Mutter delivers its queued focus from its own handler of this signal, which runs first.
@@ -905,7 +906,7 @@ export const TransientManager = GObject.registerClass({
         global.stage.disconnect(this._backgroundPressId);
         for (const id of this._displayIds) global.display.disconnect(id);
         this._displayIds = [];
-        Main.overview.disconnect(this._overviewHidingId);
+        Main.overview.disconnect(this._overviewHiddenId);
         global.stage.disconnect(this._grabbedId);
         this._focusUnderGrab = null;
         for (const { sourceId } of this._rejoinQueued.values()) {
