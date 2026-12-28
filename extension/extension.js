@@ -30,7 +30,7 @@ import { AnimationsManager } from './animations.js';
 import { MosaicLayoutStrategy } from './overviewLayout.js';
 import { MosaicRenderer } from './mosaicRenderer.js';
 import { MosaicConstraints } from './mosaicConstraint.js';
-import { TimeoutRegistry, createDebounced, afterAnimations } from './timing.js';
+import { TimeoutRegistry, createDebounced } from './timing.js';
 import { WindowHandler } from './windowHandler.js';
 import { DragHandler } from './dragHandler.js';
 import { ResizeHandler } from './resizeHandler.js';
@@ -215,10 +215,6 @@ export default class WindowMosaicExtension extends Extension {
         }
 
         this._currentWorkspaceIndex = newIndex;
-
-        afterAnimations(this.animationsManager, () => {
-            Logger.log(`Workspace animation complete - ready for operations on workspace ${newIndex}`);
-        }, this._timeoutRegistry);
     };
 
     // Syncs _currentWorkspaceIndex after reorder_workspace (no active-workspace-changed fired).
@@ -232,12 +228,15 @@ export default class WindowMosaicExtension extends Extension {
     };
 
     _workspaceAddSignal = (_, workspaceIdx) => {
-        const workspace = this._workspaceManager.get_workspace_by_index(workspaceIdx);
+        this._connectWorkspaceSignals(this._workspaceManager.get_workspace_by_index(workspaceIdx));
+    };
+
+    _connectWorkspaceSignals(workspace) {
         const eventIds = [];
         eventIds.push(workspace.connect('window-added', (ws, win) => this.windowHandler.onWindowAdded(ws, win)));
         eventIds.push(workspace.connect('window-removed', (ws, win) => this.windowHandler.onWindowRemoved(ws, win)));
         this._workspaceEventIds.push([workspace, eventIds]);
-    };
+    }
 
     // Remove bookkeeping for erased workspaces, as their signals terminate along with the object,
     // and
@@ -521,7 +520,6 @@ export default class WindowMosaicExtension extends Extension {
         this._displayEventIds.push(global.display.connect('window-entered-monitor', (_, monitor, window) => this.windowHandler.onWindowEnteredMonitor(monitor, window)));
         this._displayEventIds.push(global.display.connect('restacked', () => this.miniatureManager?.syncOverlayStacking()));
         this._onOverviewShowingId = Main.overview.connect('showing', () => {
-            this.animationsManager.setOverviewActive(true);
             this.miniatureManager?.setOverviewActive(true);
         });
         // Mutter already accepts move_resize_frame here, so real windows are in place
@@ -535,7 +533,6 @@ export default class WindowMosaicExtension extends Extension {
             this._flushMosaicToWindows();
         });
         this._onOverviewHiddenId = Main.overview.connect('hidden', () => {
-            this.animationsManager.setOverviewActive(false);
             this.miniatureManager?.setOverviewActive(false);
             // Overview stays visible through the exit, so a restore that lands during it is still queued.
             this._runPendingOverviewHiddenCallbacks();
@@ -553,14 +550,7 @@ export default class WindowMosaicExtension extends Extension {
         const nWorkspaces = this._workspaceManager.get_n_workspaces();
         for(let i = 0; i < nWorkspaces; i++) {
             const workspace = this._workspaceManager.get_workspace_by_index(i);
-            const eventIds = [];
-            eventIds.push(workspace.connect('window-added', (ws, win) => this.windowHandler.onWindowAdded(ws, win)));
-            eventIds.push(workspace.connect('window-removed', (ws, win) => this.windowHandler.onWindowRemoved(ws, win)));
-            this._workspaceEventIds.push([workspace, eventIds]);
-        }
-
-        for(let i = 0; i < nWorkspaces; i++) {
-            const workspace = this._workspaceManager.get_workspace_by_index(i);
+            this._connectWorkspaceSignals(workspace);
             const windows = workspace.list_windows();
             for (const window of windows) {
                 if (this.windowingManager.isRelated(window)) {

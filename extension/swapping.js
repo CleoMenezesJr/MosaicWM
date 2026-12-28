@@ -102,11 +102,8 @@ export const SwappingManager = GObject.registerClass({
         const side = ZONE_SIDE[zone];
         const movingToOppositeSide = side && side !== direction;
 
-        if (movingToOppositeSide) {
-            return this._findOppositeSideNeighbor(window, zone, direction, workspace, monitor);
-        } else {
-            return this._findSameSideMosaicNeighbor(window, null, null, null, null);
-        }
+        if (!movingToOppositeSide) return null;
+        return this._findOppositeSideNeighbor(window, zone, direction, workspace, monitor);
     }
 
     _findOppositeSideNeighbor(_window, sourceZone, targetSide, workspace, monitor) {
@@ -167,10 +164,6 @@ export const SwappingManager = GObject.registerClass({
         if (sideWindows.length > 0) {
             return { window: sideWindows[0], zone: null, type: 'mosaic' };
         }
-        return null;
-    }
-
-    _findSameSideMosaicNeighbor(_window, _zone, _direction, _workspace, _monitor) {
         return null;
     }
 

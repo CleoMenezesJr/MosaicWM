@@ -1019,12 +1019,6 @@ export const MiniatureManager = GObject.registerClass({
         const windowActor = window.get_compositor_private();
 
         WindowState.remove(window, IS_MINIATURE);
-        WindowState.remove(window, ANIMATING_MINIATURE);
-        WindowState.remove(window, MINIATURE_SCALE);
-        WindowState.remove(window, PRE_MINIATURE_SIZE);
-        WindowState.remove(window, MINIATURE_TARGET_POS);
-        WindowState.remove(window, MINIATURE_EXT_LEFT);
-        WindowState.remove(window, MINIATURE_EXT_TOP);
 
         // Reactive actor left orphaned would capture clicks on a dead window.
         const overlay = WindowState.get(window, MINIATURE_OVERLAY);
@@ -1033,20 +1027,8 @@ export const MiniatureManager = GObject.registerClass({
             WindowState.remove(window, MINIATURE_OVERLAY);
         }
 
-        if (windowActor) {
-            const effects = windowActor.get_effects();
-            for (const effect of effects) {
-                if (effect instanceof MiniatureEnforceEffect) {
-                    windowActor.remove_effect(effect);
-                    break;
-                }
-            }
-        }
-
-        const timeoutId = WindowState.get(window, 'miniatureJustMiniaturizedTimeoutId');
-        if (timeoutId) this._timeoutRegistry?.remove(timeoutId);
-        WindowState.remove(window, 'miniatureJustMiniaturizedTimeoutId');
-        WindowState.remove(window, 'justMiniaturized');
+        if (windowActor) this._removeEnforceEffect(windowActor);
+        this._clearMiniatureState(window);
 
         this._miniatureWindows.delete(window.get_id());
         Logger.log(`[MINIATURE] Destroyed miniature ${window.get_id()} (window closed)`);

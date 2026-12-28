@@ -28,7 +28,6 @@ export const ResizeHandler = GObject.registerClass({
         this._resizeOverflowWindow = null;
         this._resizeInOverflow = false;
         this._resizeGracePeriod = null;
-        this._resizeDebounceTimeout = null;
         this._lastResizeWindow = null;
         this._lastResizeTime = 0;
         this._lastTileTime = 0;
@@ -205,11 +204,6 @@ export const ResizeHandler = GObject.registerClass({
 
         if (isEdgeTiled) {
             this._fixEdgeTiledSizesOnResizeEnd(window, tileState.zone, grabpo);
-        }
-
-        if (this._resizeDebounceTimeout) {
-            this._timeoutRegistry.remove(this._resizeDebounceTimeout);
-            this._resizeDebounceTimeout = null;
         }
 
         this._resizeGracePeriod = monotonicNow();
@@ -770,11 +764,6 @@ export const ResizeHandler = GObject.registerClass({
     }
 
     _retileDuringActiveResize(window, workspace, monitor) {
-        if (this._resizeDebounceTimeout) {
-            this._timeoutRegistry.remove(this._resizeDebounceTimeout);
-            this._resizeDebounceTimeout = null;
-        }
-
         // Fits means fits once everyone else gives way along their own axis, not at today's sizes.
         const canFit = !this.tilingManager.retileWithAllocation(workspace, monitor, null, { dryRun: true }).overflow;
         const mosaicWindows = this.windowingManager.getMonitorWorkspaceWindows(workspace, monitor)

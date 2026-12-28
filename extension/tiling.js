@@ -110,9 +110,6 @@ function allocationKey(participants, area) {
 
 export const TilingManager = GObject.registerClass({
     GTypeName: 'MosaicTilingManager',
-    Signals: {
-        'mosaic-changed': { param_types: [GObject.TYPE_OBJECT] }, // Emitted when layout changes (param: workspace)
-    },
 }, class TilingManager extends GObject.Object {
     _init(_extension) {
         super._init();
@@ -2989,7 +2986,6 @@ export const TilingManager = GObject.registerClass({
         }
 
         const result = { overflow, layout: this._cachedTileResult?.windows || null, computedRegions };
-        this.emit('mosaic-changed', workspace);
 
         if (!isRecursive)
             this._pendingMiniatureWindows = [];
@@ -3362,31 +3358,6 @@ export const TilingManager = GObject.registerClass({
         if (preferred && !window.is_fullscreen() && !window.is_maximized() && !isConstrained) {
             existingDescriptor.width = preferred.width;
             existingDescriptor.height = preferred.height;
-        }
-    }
-
-    restorePreferredSize(window) {
-        if (!window) return;
-
-        const preferredSize = WindowState.get(window, 'preferredSize') ||
-                              WindowState.get(window, 'openingSize');
-
-        if (preferredSize) {
-            Logger.log(`restorePreferredSize: Restoring window ${window.get_id()} to ${preferredSize.width}x${preferredSize.height}`);
-            const frame = window.get_frame_rect();
-            MosaicConstraints.commitRegion(window, { x: frame.x, y: frame.y, width: preferredSize.width, height: preferredSize.height });
-
-            WindowState.set(window, 'targetSmartResizeSize', null);
-        } else {
-            Logger.log(`restorePreferredSize: No preferred size found for ${window.get_id()}`);
-        }
-    }
-
-    saveOriginalSize(window) {
-        if (!WindowState.has(window, 'originalSize')) {
-            const frame = window.get_frame_rect();
-            WindowState.set(window, 'originalSize', { width: frame.width, height: frame.height });
-            Logger.log(`saveOriginalSize: Saved ${window.get_id()} as ${frame.width}x${frame.height}`);
         }
     }
 

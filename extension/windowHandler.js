@@ -1337,9 +1337,6 @@ export const WindowHandler = GObject.registerClass({
         // deferred entrance once the actor is actually mapped.
         if (!this.shouldSkipSlideIn(window)) {
             WindowState.set(window, 'pendingFirstPlacement', true);
-            // The overview reports visible through its whole exit animation, so this also
-            // marks windows that map while it is closing.
-            if (Main.overview.visible) WindowState.set(window, 'overviewArrival', true);
             const actor = window.get_compositor_private();
             // onWindowCreated races independently and may have already started (or
             // queued) the real entrance ease by the time this runs. Resetting opacity

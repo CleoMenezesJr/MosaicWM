@@ -22,9 +22,6 @@ import GObject from 'gi://GObject';
 
 export const EdgeTilingManager = GObject.registerClass({
     GTypeName: 'MosaicEdgeTilingManager',
-    Signals: {
-        'edge-tiling-changed': { param_types: [GObject.TYPE_OBJECT, GObject.TYPE_INT] }, // (window, zone)
-    },
 }, class EdgeTilingManager extends GObject.Object {
     _init() {
         super._init();
@@ -657,7 +654,6 @@ export const EdgeTilingManager = GObject.registerClass({
             const state = WindowState.get(window, 'edgeTilingState');
             if (state) state.zone = zone;
             Logger.log(`Maximized window ${winId}`);
-            this.emit('edge-tiling-changed', window, zone);
             return true;
         }
 
@@ -784,9 +780,6 @@ export const EdgeTilingManager = GObject.registerClass({
             Logger.log(`Converted window original state: ${convertedState.width}x${convertedState.height} (preserving for restore)`);
             convertedState.zone = conversion.newZone;
         }
-
-        this.emit('edge-tiling-changed', window, zone);
-        this.emit('edge-tiling-changed', conversion.window, conversion.newZone);
 
         this._settleQuarterHeights(window, zone, rect, convertedRect, workArea, workspace, monitor, conversion, ownHeight, partnerHeight);
     }

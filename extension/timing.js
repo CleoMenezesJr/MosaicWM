@@ -115,10 +115,6 @@ export class TimeoutRegistry {
         this._timeouts.clear();
     }
 
-    get count() {
-        return this._timeouts.size;
-    }
-
     destroy() {
         this.clearAll();
     }
