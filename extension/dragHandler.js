@@ -389,7 +389,7 @@ export const DragHandler = GObject.registerClass({
 
         // resizeHandler.onResizeEnd below takes care of resize-end retiling and holds
         // resizingWindowId set across the final retile
-        // to avoid animation jiggle. Leave out stopDrag's own retile here to avoid two overlapping
+        // to keep the released size. Leave out stopDrag's own retile here to avoid two overlapping
         // tiling passes.
         // An edge drop already fixed what its preview showed; the reorder's own layout still counts
         // the window that just departed for the tile.
