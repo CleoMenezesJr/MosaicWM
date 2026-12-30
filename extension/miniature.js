@@ -890,6 +890,7 @@ export const MiniatureManager = GObject.registerClass({
             if (WindowState.get(window, MINIATURE_ANIM_KIND) === 'restore')
                 WindowState.remove(window, MINIATURE_ANIM_KIND);
             this._detachRestoreRaceGuard(window, windowActor);
+            windowActor.set_scale(1.0, 1.0);
             return;
         }
         windowActor.ease({
