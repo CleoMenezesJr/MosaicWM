@@ -3911,7 +3911,6 @@ export const TilingManager = GObject.registerClass({
     _applyPendingMiniature(w, d, sim) {
         if (!WindowState.has(w, 'preferredSize'))
             WindowState.set(w, 'preferredSize', { width: d.naturalSize.width, height: d.naturalSize.height });
-        WindowState.set(w, 'originalSize', { width: d.naturalSize.width, height: d.naturalSize.height });
         WindowState.set(w, 'isConstrainedByMosaic', true);
         // The frame never goes to the thumbnail size, so a leftover target or armed verification reads
         // as a refusal and pins a fake minimum.
@@ -3945,7 +3944,6 @@ export const TilingManager = GObject.registerClass({
         const frame = w.get_frame_rect();
         if (!WindowState.has(w, 'preferredSize'))
             WindowState.set(w, 'preferredSize', { width: d.current.width, height: d.current.height });
-        WindowState.set(w, 'originalSize', { width: d.current.width, height: d.current.height });
         WindowState.set(w, 'isConstrainedByMosaic', true);
         // Mirrors the grow-back branch clearing targetSmartResizeSize: a window can't be both
         // "constrained to sim" and "still growing toward an earlier restore target", and
