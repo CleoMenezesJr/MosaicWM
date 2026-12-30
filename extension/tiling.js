@@ -2910,6 +2910,7 @@ export const TilingManager = GObject.registerClass({
             // The miniaturization above still stands; finalize it here too, or the flagged
             // window never gets its miniature and stays frozen out of every later pass.
             this._finalizeTilePass(overflow, meta_windows, computedRegions, tileArea, workspace, isRecursive);
+            this._unlockWorkspaceEarlyReturn(workspace);
             return { overflow: true, layout: null };
         }
 
