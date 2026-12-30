@@ -569,7 +569,7 @@ export const WindowHandler = GObject.registerClass({
         WindowState.remove(window, 'maximizedUndoInfo');
 
         if (this._wasExcluded(window)) {
-            Logger.log('Excluded window closed - no workspace navigation');
+            Logger.log('Excluded window closed; nothing to retile');
             return;
         }
 
@@ -583,19 +583,6 @@ export const WindowHandler = GObject.registerClass({
                     this._retileAfterWindowGone(window, this._resolveRetileWorkspace(workspace), monitor);
                 }, this._ext._timeoutRegistry);
             }, this._ext._timeoutRegistry);
-
-            const windows = this.windowingManager.getMonitorWorkspaceWindows(workspace, monitor);
-            const managedWindows = windows.filter(w => !this.windowingManager.isExcluded(w));
-
-            if (managedWindows.length === 0) {
-                // Skip if overflow is in progress; window is being moved and will arrive soon
-                if (this._ext._overflowInProgress) {
-                    Logger.log('Workspace is empty but overflow in progress; skipping navigation');
-                    return;
-                }
-
-                this.windowingManager.renavigate(workspace, true, this._ext._lastVisitedWorkspace, monitor);
-            }
         }
     }
 
