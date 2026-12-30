@@ -1307,8 +1307,9 @@ export const EdgeTilingManager = GObject.registerClass({
         });
     }
 
-    _handleResizeWithMosaic(_window, workspace, monitor) {
-        if (this._tilingManager) {
+    // A tile under a grab leaves the mosaic still; fixMosaicAfterEdgeResize lays it out on the release.
+    _handleResizeWithMosaic(window, workspace, monitor) {
+        if (this._tilingManager && this._animationsManager.getResizingWindowId() !== window.get_id()) {
             Logger.log('Edge-tiled window resizing - retiling mosaic to adapt');
             this._tilingManager.tileWorkspaceWindows(workspace, null, monitor, true);
         }
@@ -1395,13 +1396,17 @@ export const EdgeTilingManager = GObject.registerClass({
             }
             return;
         }
+        // The mosaic held still during the grab, so it has to make room before it can bound the tile.
+        // When it can't, a window leaves instead and the regions still describe the old layout.
+        if (this._tilingManager.tileWorkspaceWindows(workspace, null, monitor, true).overflow) return;
+
         // The maximum width for an edge tile is the work area minus the space required by the mosaic.
 
         let mosaicMinX = Infinity;
         let mosaicMaxX = 0;
         for (const w of mosaicWindows) {
-            // A miniature's frame stays full size wherever it was; only its region is what's drawn.
-            const f = WindowState.get(w, IS_MINIATURE) ? MosaicModel.geometryOf(w) : w.get_frame_rect();
+            // A miniature's frame stays full size and a shrinking client acks late, so read the region.
+            const f = MosaicModel.geometryOf(w);
             mosaicMinX = Math.min(mosaicMinX, f.x);
             mosaicMaxX = Math.max(mosaicMaxX, f.x + f.width);
         }
@@ -1432,9 +1437,7 @@ export const EdgeTilingManager = GObject.registerClass({
                 MosaicModel.setRegion(edgeTiledWindow, region, workspace, monitor);
                 MosaicConstraints.commitRegion(edgeTiledWindow, region);
             });
-        }
 
-        if (this._tilingManager) {
             Logger.log('Retiling mosaic after edge tile resize');
             this._timeoutRegistry.add(100, () => {
                 this._tilingManager.tileWorkspaceWindows(workspace, null, monitor, true);

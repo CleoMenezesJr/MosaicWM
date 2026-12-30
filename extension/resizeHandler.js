@@ -172,9 +172,12 @@ export const ResizeHandler = GObject.registerClass({
         this.tilingManager.isResizing = true;
         this.animationsManager.setResizingWindow(window.get_id());
 
+        const frame = window.get_frame_rect();
         this._resizeStart = {
             id: window.get_id(),
             touched: false,
+            centerX: frame.x + frame.width / 2,
+            centerY: frame.y + frame.height / 2,
             smartTarget: WindowState.get(window, 'targetSmartResizeSize'),
             restoredTarget: WindowState.get(window, 'targetRestoredSize'),
         };
@@ -186,7 +189,7 @@ export const ResizeHandler = GObject.registerClass({
     }
 
     onResizeEnd(window, grabpo, skipTiling) {
-        // Keep resizingWindowId set during final retile to prevent animation jiggle
+        // Keep resizingWindowId set during final retile so the window keeps the size it was released at
         Logger.log(`Resize ended for window ${window.get_id()}`);
         if (this._endUntouchedResize(window)) return;
 
@@ -213,10 +216,16 @@ export const ResizeHandler = GObject.registerClass({
         } else if (!isEdgeTiled && !skipTiling) {
             this.tilingManager.savePreferredSize(window);
             this.tilingManager.invalidateLayoutCache();
-            this.tilingManager.tileWorkspaceWindows(window.get_workspace(), null, window.get_monitor(), true);
+            // Unlatched, the window's own move here would retile at a size its client is about to replace.
+            this._sizeChanged = true;
+            try {
+                this.tilingManager.tileWorkspaceWindows(window.get_workspace(), null, window.get_monitor(), true);
+            } finally {
+                this._sizeChanged = false;
+            }
         }
 
-        // Clear resizing state AFTER final retile to prevent animation jiggle on drop
+        // Clear resizing state AFTER final retile, which reads it
         this.animationsManager.setResizingWindow(null);
     }
 
@@ -426,8 +435,8 @@ export const ResizeHandler = GObject.registerClass({
         return WindowState.get(window, 'monitorMoveSource') === window.get_monitor();
     }
 
-    // Ahead of every filter in onSizeChanged: ticks retile during the grab, so a grab released at
-    // its starting size still needs the end retile to put everyone back in their slots.
+    // Ahead of every filter in onSizeChanged: a grab released at its starting size has still replaced
+    // the preferred size on the way, so it needs the end retile rather than the undo.
     _noteGrabSizeChange(window) {
         if (this._resizeStart?.id === window.get_id()) this._resizeStart.touched = true;
     }
@@ -692,9 +701,8 @@ export const ResizeHandler = GObject.registerClass({
         return !!(tileState && tileState.zone !== TileZone.NONE);
     }
 
-    // A sibling resizing during a grab is echoing the region this handler itself
-    // committed; reacting would feed our own acks back in as new retiles. The next
-    // tick, or the release retile, reads the sibling's live frame anyway.
+    // Only the grabbed window can overflow the mosaic during a grab. A sibling resizing
+    // meanwhile is left to the release retile, which reads its live frame anyway.
     _isGrabSiblingEcho(windowId) {
         if (!this._currentGrabOp || !isResizeGrabOp(this._currentGrabOp)) return false;
         return this._manualResizeWindowId !== null && windowId !== this._manualResizeWindowId;
@@ -763,7 +771,11 @@ export const ResizeHandler = GObject.registerClass({
         }
     }
 
+    // Under a grab the mosaic waits for the release; a tick only grows the window in place and
+    // updates the ghost.
     _retileDuringActiveResize(window, workspace, monitor) {
+        if (this.tilingManager.isResizing) this._growAroundCenter(window, workspace);
+
         // Fits means fits once everyone else gives way along their own axis, not at today's sizes.
         const canFit = !this.tilingManager.retileWithAllocation(workspace, monitor, null, { dryRun: true }).overflow;
         const mosaicWindows = this.windowingManager.getMonitorWorkspaceWindows(workspace, monitor)
@@ -783,6 +795,20 @@ export const ResizeHandler = GObject.registerClass({
         this._recoverAndTileDuringResize(window, workspace, monitor, mosaicWindows, canFit);
     }
 
+    // At the edge of the work area Mutter clamps the move, so the window keeps growing the other way.
+    _growAroundCenter(window, workspace) {
+        const start = this._resizeStart;
+        if (start?.id !== window.get_id() || !this._ext.isMosaicEnabledForWorkspace(workspace)) return;
+
+        const { width, height } = window.get_frame_rect();
+        this._sizeChanged = true;
+        try {
+            window.move_frame(false, Math.floor(start.centerX - width / 2), Math.floor(start.centerY - height / 2));
+        } finally {
+            this._sizeChanged = false;
+        }
+    }
+
     _enterResizeGhostMode(window, workspace, monitor) {
         if (WindowState.get(window, 'waitingForGeometry') || !WindowState.get(window, 'geometryReady')) {
             return;
@@ -793,6 +819,7 @@ export const ResizeHandler = GObject.registerClass({
         const actor = window.get_compositor_private();
         if (actor) actor.opacity = 128;
         Logger.log(`Resize overflow detected for window ${window.get_id()} - enabling ghost mode`);
+        if (this.tilingManager.isResizing) return;
         this.tilingManager.tileWorkspaceWindows(workspace, null, monitor, true, false);
     }
 
@@ -804,6 +831,7 @@ export const ResizeHandler = GObject.registerClass({
             if (actor) actor.opacity = 255;
             Logger.log(`Window ${window.get_id()} recovered from resize overflow`);
         }
+        if (this.tilingManager.isResizing) return;
 
         const excludeWindow = this._resizeInOverflow ? window : null;
         const excludeFromTiling = this._resizeInOverflow;

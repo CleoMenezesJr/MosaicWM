@@ -144,11 +144,6 @@ export const AnimationsManager = GObject.registerClass({
     shouldAnimateWindow(window, draggedWindow = null) {
         if (!getAnimationsEnabled()) return false;
         if (Main.overview.visible) return false;
-        if (this._resizingWindowId !== null) {
-            // A leaked id here would quietly stop every window animating, so log it
-            Logger.log(`[ANIM-DIAG] shouldAnimate ${window.get_id()}: no ease (resizingWindowId=${this._resizingWindowId})`);
-            return false;
-        }
 
         if (draggedWindow && window.get_id() === draggedWindow.get_id()) {
             return false;
@@ -235,6 +230,25 @@ export const AnimationsManager = GObject.registerClass({
         this._primeAndEase(window, windowActor, targetRect, {
             currentFrame, currentTx, currentTy, currentScaleX, currentScaleY, slideInOffset, visibleOrigin,
             userOp, skipScale, effectiveDuration, animationMode, firstPlacement, onComplete, hold, ease,
+        });
+    }
+
+    // Leaves the size alone, since a client may still be about to commit the last one of a resize and
+    // requesting another here would override it.
+    easePosition(window, x, y) {
+        const windowActor = window.get_compositor_private();
+        const from = window.get_frame_rect();
+        window.move_frame(false, x, y);
+        if (!windowActor || !this.shouldAnimateWindow(window)) return;
+
+        const to = window.get_frame_rect();
+        const fromTx = from.x - to.x;
+        const fromTy = from.y - to.y;
+        windowActor.set_translation(fromTx, fromTy, 0);
+        this.animateTranslation(window, windowActor, {
+            fromTx, fromTy, toTx: 0, toTy: 0,
+            duration: Math.ceil(ANIMATION_DURATION * getSlowDownFactor()),
+            ease: REFLOW_EASE,
         });
     }
 

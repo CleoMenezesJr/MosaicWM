@@ -2459,9 +2459,9 @@ export const TilingManager = GObject.registerClass({
         }
 
         if (windowDesc.id === ctx.resizingWindowId) {
-            // The user's own resize owns the size; only the position follows the layout.
+            // The user's own resize owns the size; only the position follows the layout, on the release.
             this._recordRegion(window, region, ctx);
-            window.move_frame(false, tx, ty);
+            if (!this.isResizing) this._animationsManager.easePosition(window, tx, ty);
             return;
         }
 
@@ -3594,7 +3594,7 @@ export const TilingManager = GObject.registerClass({
         const memo = slots.get(slot);
         // Restoring under a resize grab re-miniaturizes a tick later, so restores wait for release; an
         // edge preview must show restores the drop keeps. The release pass carries resizingWindowId to hold
-        // animations off, so we check isResizing for the grab.
+        // the released size, so we check isResizing for the grab.
         const live = this.isResizing;
         const anyFits = sizes => !this._tile(sizes, tileArea, true).overflow;
         const heldFits = holdArrangement ? this._heldArrangementFits(participants, tileArea) : null;
