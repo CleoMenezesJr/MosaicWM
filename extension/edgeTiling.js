@@ -8,7 +8,7 @@ import Meta from 'gi://Meta';
 import * as constants from './constants.js';
 import { TileZone, ZONE_SIDE, ZONE_HALF, ZONE_VERTICAL_PAIR, SIDE_ZONES } from './constants.js';
 import * as WindowState from './windowState.js';
-import { IS_MINIATURE, ANIMATING_MINIATURE, MINIATURE_ANIM_KIND } from './windowState.js';
+import { IS_MINIATURE } from './windowState.js';
 import { getMiniatureSize } from './miniature.js';
 import { MosaicModel } from './mosaicModel.js';
 import { MosaicConstraints } from './mosaicConstraint.js';
@@ -532,15 +532,6 @@ export const EdgeTilingManager = GObject.registerClass({
         return true;
     }
 
-    // Edge tiling and miniaturization are exclusive. Keep the actor's transform as-is, since
-    // animateWindow eases from it; stale anim keys would make it skip the scale ease.
-    _dropMiniature(window) {
-        if (!this._miniatureManager || !WindowState.get(window, IS_MINIATURE)) return;
-        this._miniatureManager.destroyMiniature(window);
-        WindowState.remove(window, ANIMATING_MINIATURE);
-        WindowState.remove(window, MINIATURE_ANIM_KIND);
-    }
-
     checkQuarterExpansion(workspace, monitor) {
         const edgeTiledWindows = this.getEdgeTiledWindows(workspace, monitor);
         if (edgeTiledWindows.length === 0) return;
@@ -715,7 +706,7 @@ export const EdgeTilingManager = GObject.registerClass({
     }
 
     _placeTile(window, zone, rect, skipOverflowCheck, split) {
-        this._dropMiniature(window);
+        this._miniatureManager?.releaseMiniature(window);
         // The zone now sets this window's frame, so a leftover smart-resize target would only
         // make the clamp detector learn a false minimum against it.
         WindowState.remove(window, 'targetSmartResizeSize');
@@ -1088,7 +1079,7 @@ export const EdgeTilingManager = GObject.registerClass({
         this.saveWindowState(mosaicWindow);
         const oppState = this.getWindowState(mosaicWindow);
         if (oppState) oppState.zone = oppositeZone;
-        this._dropMiniature(mosaicWindow);
+        this._miniatureManager?.releaseMiniature(mosaicWindow);
 
         this.applyTile(mosaicWindow, oppositeZone, workArea);
         this.registerAutoTileDependency(mosaicWindow, tiledWindow);

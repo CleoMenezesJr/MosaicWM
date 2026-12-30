@@ -554,6 +554,10 @@ export const TransientManager = GObject.registerClass({
         const record = { state: null, heldBy, signalIds: this._connectWindow(window) };
         this._records.set(window, record);
         WindowState.set(window, TRANSIENT, true);
+        // A thumbnail holds its transform at paint, and one still pending is created at the end of
+        // this same pass; either would draw over the strip's transform.
+        this._ext.tilingManager.cancelPendingMiniature(window);
+        this._ext.miniatureManager.releaseMiniature(window);
         this._ext.windowHandler.handleExclusionStateChange(window);
         if (foreground)
             this.bringForward(window);

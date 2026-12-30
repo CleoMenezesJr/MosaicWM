@@ -3908,12 +3908,16 @@ export const TilingManager = GObject.registerClass({
         this._pendingReshrinks.push({ window: w, miniSize: size });
     }
 
+    cancelPendingMiniature(window) {
+        WindowState.remove(window, PENDING_MINIATURE);
+        this._pendingMiniatureWindows = (this._pendingMiniatureWindows ?? []).filter(pm => pm.window !== window);
+    }
+
     _applyAllocatedRestore(w, p, size) {
         if (WindowState.get(w, IS_MINIATURE)) {
             this._extension?.miniatureManager?.restoreMiniature(w, null, { activate: false });
         } else {
-            WindowState.remove(w, PENDING_MINIATURE);
-            this._pendingMiniatureWindows = (this._pendingMiniatureWindows ?? []).filter(pm => pm.window !== w);
+            this.cancelPendingMiniature(w);
         }
         WindowState.set(w, 'targetRestoredSize', { width: size.width, height: size.height });
         const shrunk = size.width < p.natural.width - 2 || size.height < p.natural.height - 2;
