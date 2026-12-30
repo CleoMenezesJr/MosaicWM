@@ -592,6 +592,7 @@ export const WindowHandler = GObject.registerClass({
 
         // 'unmanaged' would do this, but it's disconnected below, and by then the actor may be gone.
         this.animationsManager.releaseClosingWindow(window);
+        this._ext.resizeHandler.disarmClampVerification(window);
 
         this.disconnectWindowSignals(window);
 
