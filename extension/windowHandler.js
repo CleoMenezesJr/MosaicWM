@@ -66,7 +66,7 @@ export const WindowHandler = GObject.registerClass({
     // Some windows aren't identifiable at map time (wm_class can arrive seconds
     // late), so retry the gate whenever the relevant state changes.
     _awaitWindowReadiness(window, tryProceed) {
-        this._awaitWindow(window, ['notify::wm-class', 'size-changed', 'notify::minimized'], tryProceed);
+        this._awaitWindow(window, ['notify::wm-class', 'size-changed', 'notify::minimized', 'shown'], tryProceed);
     }
 
     _awaitWindow(window, signals, tryProceed) {
