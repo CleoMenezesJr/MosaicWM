@@ -45,6 +45,8 @@ export const WindowHandler = GObject.registerClass({
 
     destroy() {
         this._windowTracker.disconnect(this._startupChangedId);
+        // The failsafe that would show them went away with the timeouts.
+        for (const actor of global.get_window_actors()) this.revealPendingEntrance(actor.meta_window);
         this._shiftLaunches.clear();
         for (const entry of this._evaluationQueue)
             WindowState.remove(entry.window, 'pendingInQueue');
