@@ -528,11 +528,19 @@ export const EdgeTilingManager = GObject.registerClass({
         return true;
     }
 
-    // Edge tiling and miniaturization are exclusive. Keep the actor's transform as-is, since
-    // animateWindow eases from it; stale anim keys would make it skip the scale ease.
+    // Edge tiling and miniaturization are exclusive. An animated tile keeps the actor's
+    // transform, since animateWindow eases from it; stale anim keys would make it skip the scale ease.
     _dropMiniature(window) {
         if (!this._miniatureManager || !WindowState.get(window, IS_MINIATURE)) return;
         this._miniatureManager.destroyMiniature(window);
+        // A tile placed without an animation only commits the frame, which leaves the actor scaled down.
+        const actor = window.get_compositor_private();
+        if (actor && !this._animationsManager?.shouldAnimateWindow(window)) {
+            this._animationsManager?.stopTranslationEase(window.get_id());
+            actor.remove_all_transitions();
+            actor.set_scale(1, 1);
+            actor.set_translation(0, 0, 0);
+        }
         WindowState.remove(window, ANIMATING_MINIATURE);
         WindowState.remove(window, MINIATURE_ANIM_KIND);
     }
