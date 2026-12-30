@@ -560,6 +560,9 @@ export const WindowHandler = GObject.registerClass({
 
         Logger.log(`onWindowDestroyed: ${windowId}`);
 
+        // 'unmanaged' would do this, but it's disconnected below, and by then the actor may be gone.
+        this.animationsManager.releaseClosingWindow(window);
+
         this.disconnectWindowSignals(window);
 
         if (this._ext.miniatureManager && WindowState.get(window, IS_MINIATURE)) {

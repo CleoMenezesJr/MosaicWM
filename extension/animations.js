@@ -930,6 +930,22 @@ export const AnimationsManager = GObject.registerClass({
         }
     }
 
+    // A closing window is still on its workspace here, and waking the waiters now would lay it out
+    // again. They wait for the idle, when it's gone.
+    releaseClosingWindow(window) {
+        const id = window.get_id();
+        this._pendingEntranceEases.delete(id);
+        this._stopOpacityTimeline(id);
+        this._stopTranslationTimeline(id);
+        this._cancelResizeFollower(id);
+        this._animatingTargets.delete(id);
+        if (!this._animatingWindows.delete(id)) return;
+        this._timeoutRegistry.addIdle(() => {
+            this._checkAllAnimationsComplete();
+            return GLib.SOURCE_REMOVE;
+        }, 'animations_windowClosed');
+    }
+
     // Drops any entrance ease still pending map before the window was excluded
     // from tiling, so it can't fire later and clobber the snap-to-visible reset.
     cancelPendingEntrance(window) {
