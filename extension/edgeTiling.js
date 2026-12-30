@@ -532,6 +532,12 @@ export const EdgeTilingManager = GObject.registerClass({
         return true;
     }
 
+    // A tile placed without an animation only commits the frame, which leaves the actor scaled down.
+    _dropMiniature(window) {
+        const eased = !!this._animationsManager?.shouldAnimateWindow(window);
+        this._miniatureManager?.releaseMiniature(window, { keepTransform: eased });
+    }
+
     checkQuarterExpansion(workspace, monitor) {
         const edgeTiledWindows = this.getEdgeTiledWindows(workspace, monitor);
         if (edgeTiledWindows.length === 0) return;
@@ -706,7 +712,7 @@ export const EdgeTilingManager = GObject.registerClass({
     }
 
     _placeTile(window, zone, rect, skipOverflowCheck, split) {
-        this._miniatureManager?.releaseMiniature(window);
+        this._dropMiniature(window);
         // The zone now sets this window's frame, so a leftover smart-resize target would only
         // make the clamp detector learn a false minimum against it.
         WindowState.remove(window, 'targetSmartResizeSize');
@@ -1079,7 +1085,7 @@ export const EdgeTilingManager = GObject.registerClass({
         this.saveWindowState(mosaicWindow);
         const oppState = this.getWindowState(mosaicWindow);
         if (oppState) oppState.zone = oppositeZone;
-        this._miniatureManager?.releaseMiniature(mosaicWindow);
+        this._dropMiniature(mosaicWindow);
 
         this.applyTile(mosaicWindow, oppositeZone, workArea);
         this.registerAutoTileDependency(mosaicWindow, tiledWindow);

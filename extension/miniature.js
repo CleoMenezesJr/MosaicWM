@@ -1021,12 +1021,18 @@ export const MiniatureManager = GObject.registerClass({
     }
 
     // For a window that leaves the mosaic but stays open. No restore: that retiles, and this runs in
-    // the middle of tile passes. The actor keeps its transform for the new owner to ease from, and
-    // stale anim keys would make that ease skip the scale.
-    releaseMiniature(window) {
+    // the middle of tile passes. keepTransform is for a new owner that eases from where the
+    // thumbnail was drawn; stale anim keys would make that ease skip the scale.
+    releaseMiniature(window, { keepTransform = true } = {}) {
         if (!WindowState.get(window, IS_MINIATURE)) return;
         this._stopTranslationTakeover(window);
         this.destroyMiniature(window);
+        const actor = window.get_compositor_private();
+        if (!keepTransform && actor) {
+            actor.remove_all_transitions();
+            actor.set_scale(1, 1);
+            actor.set_translation(0, 0, 0);
+        }
         WindowState.remove(window, MINIATURE_ANIM_KIND);
     }
 
