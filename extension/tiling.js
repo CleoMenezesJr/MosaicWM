@@ -2907,6 +2907,7 @@ export const TilingManager = GObject.registerClass({
         const squeezed = this._noteTileArea(workspace, monitor, tileArea, overflow, reference_meta_window);
         if (this._ejectForSurvivingOverflow(overflow, meta_windows, workspace, monitor, keep_oversized_windows, reference_meta_window, squeezed)) {
             this._finalizeTilePass(overflow, meta_windows, computedRegions, tileArea, workspace, isRecursive);
+            this._unlockWorkspaceEarlyReturn(workspace);
             return { overflow: true, layout: null };
         }
 
@@ -3639,7 +3640,6 @@ export const TilingManager = GObject.registerClass({
         const frame = w.get_frame_rect();
         if (!WindowState.has(w, 'preferredSize'))
             WindowState.set(w, 'preferredSize', { width: d.current.width, height: d.current.height });
-        WindowState.set(w, 'originalSize', { width: d.current.width, height: d.current.height });
         WindowState.set(w, 'isConstrainedByMosaic', true);
         // Mirrors the grow-back branch clearing targetSmartResizeSize: a window can't be both
         // "constrained to sim" and "still growing toward an earlier restore target", and
