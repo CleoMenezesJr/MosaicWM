@@ -47,6 +47,7 @@ const MosaicMenuToggle = GObject.registerClass(
             this._workspaceManager = global.workspace_manager;
             this._wsAddedId = this._workspaceManager.connect('workspace-added', () => this._rebuildWorkspaceList());
             this._wsRemovedId = this._workspaceManager.connect('workspace-removed', () => this._rebuildWorkspaceList());
+            this._wsReorderedId = this._workspaceManager.connect('workspaces-reordered', () => this._rebuildWorkspaceList());
             this._wsSwitchedId = this._workspaceManager.connect('active-workspace-changed', () => this._updateCurrentWorkspaceHighlight());
 
             this._rebuildWorkspaceList();
@@ -185,6 +186,10 @@ const MosaicMenuToggle = GObject.registerClass(
             if (this._wsRemovedId) {
                 this._workspaceManager.disconnect(this._wsRemovedId);
                 this._wsRemovedId = null;
+            }
+            if (this._wsReorderedId) {
+                this._workspaceManager.disconnect(this._wsReorderedId);
+                this._wsReorderedId = null;
             }
             if (this._wsSwitchedId) {
                 this._workspaceManager.disconnect(this._wsSwitchedId);
