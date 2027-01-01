@@ -5,8 +5,10 @@ import GObject from 'gi://GObject';
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 import Clutter from 'gi://Clutter';
+import Graphene from 'gi://Graphene';
 import Meta from 'gi://Meta';
 import Shell from 'gi://Shell';
+import St from 'gi://St';
 
 import * as Logger from './logger.js';
 import * as constants from './constants.js';
@@ -182,6 +184,8 @@ const MiniatureEnforceEffect = GObject.registerClass({
     }
 });
 
+const CLOSE_BUTTON_FADE_MS = 200;
+
 const MiniatureClickOverlay = GObject.registerClass({
     GTypeName: 'MosaicMiniatureClickOverlay',
 }, class MiniatureClickOverlay extends Clutter.Actor {
@@ -197,7 +201,6 @@ const MiniatureClickOverlay = GObject.registerClass({
             reactive: true,
             // The icon child would take on zero opacity, and this actor paints nothing regardless.
             opacity: 255,
-            layout_manager: new Clutter.BinLayout(),
             x: tgt.x,
             y: tgt.y,
             width,
@@ -221,11 +224,60 @@ const MiniatureClickOverlay = GObject.registerClass({
             this._icon.set({
                 reactive: false,
                 opacity: 0,
-                x_align: Clutter.ActorAlign.CENTER,
-                y_align: Clutter.ActorAlign.CENTER,
             });
             this.add_child(this._icon);
+            this._icon.add_constraint(new Clutter.AlignConstraint({
+                source: this,
+                align_axis: Clutter.AlignAxis.X_AXIS,
+                factor: 0.5,
+            }));
+            this._icon.add_constraint(new Clutter.AlignConstraint({
+                source: this,
+                align_axis: Clutter.AlignAxis.Y_AXIS,
+                factor: 0.5,
+            }));
         }
+
+        const layout = Meta.prefs_get_button_layout();
+        this._closeButtonSide = layout.left_buttons.includes(Meta.ButtonFunction.CLOSE)
+            ? St.Side.LEFT
+            : St.Side.RIGHT;
+
+        this._closeButton = new St.Button({
+            visible: false,
+            style_class: 'window-close',
+            icon_name: 'preview-close-symbolic',
+        });
+
+        this._closeButton.add_constraint(new Clutter.AlignConstraint({
+            source: this,
+            align_axis: Clutter.AlignAxis.X_AXIS,
+            pivot_point: new Graphene.Point({ x: 0.5, y: -1 }),
+            factor: this._closeButtonSide === St.Side.LEFT ? 0 : 1,
+        }));
+        this._closeButton.add_constraint(new Clutter.AlignConstraint({
+            source: this,
+            align_axis: Clutter.AlignAxis.Y_AXIS,
+            pivot_point: new Graphene.Point({ x: -1, y: 0.5 }),
+            factor: 0,
+        }));
+        this.add_child(this._closeButton);
+
+        this._closeButtonVisible = false;
+
+        this._closeButton.connect('clicked', () => {
+            if (this._destroyed || !this._closeButtonVisible) return;
+            Logger.log(`[MINIATURE] Close button clicked for ${window.get_id()}`);
+            this._window.delete(global.get_current_time());
+        });
+        this._closeButton.connect('leave-event', (_actor, event) => {
+            const related = event?.get_related?.();
+            if (related === this || (related && this.contains(related)))
+                return Clutter.EVENT_PROPAGATE;
+            this._cancelHoverRest();
+            this._hideCloseButton();
+            return Clutter.EVENT_PROPAGATE;
+        });
 
         // Reflect window actor visibility so the reactive overlay can't be picked from other
         // workspaces at the same screen position.
@@ -237,6 +289,7 @@ const MiniatureClickOverlay = GObject.registerClass({
         }
 
         const restore = () => {
+            this._hideCloseButton(false);
             Logger.log(`[MINIATURE] Click overlay clicked for ${window.get_id()}`);
             this._miniatureManager.restoreMiniature(window, null);
         };
@@ -258,11 +311,58 @@ const MiniatureClickOverlay = GObject.registerClass({
         // focus-follows-mouse never reaches the miniature. Perform the hover focus ourselves.
         this.connect('motion-event', () => {
             this._onHover();
+            this._showCloseButton();
             return Clutter.EVENT_PROPAGATE;
         });
-        this.connect('leave-event', () => {
+        this.connect('leave-event', (_actor, event) => {
+            const related = event?.get_related?.();
+            if (related && this.contains(related))
+                return Clutter.EVENT_PROPAGATE;
             this._cancelHoverRest();
+            this._hideCloseButton();
             return Clutter.EVENT_PROPAGATE;
+        });
+    }
+
+    _showCloseButton() {
+        if (this._destroyed || !this._closeButton || this._closeButtonVisible) return;
+        if (this._iconSuppressReasons.size > 0) return;
+        if (!this._window.can_close()) return;
+        if (this._miniatureManager.isHoverFocusEnabled()) return;
+
+        this._closeButtonVisible = true;
+
+        const parent = this.get_parent();
+        if (parent) parent.set_child_above_sibling(this, null);
+        this.set_child_above_sibling(this._closeButton, null);
+
+        this._closeButton.remove_all_transitions();
+        this._closeButton.opacity = 0;
+        this._closeButton.show();
+        this._closeButton.ease({
+            opacity: 255,
+            duration: CLOSE_BUTTON_FADE_MS,
+            mode: Clutter.AnimationMode.EASE_OUT_QUAD,
+        });
+    }
+
+    _hideCloseButton(animate = true) {
+        if (this._destroyed || !this._closeButton || !this._closeButtonVisible) return;
+        this._closeButtonVisible = false;
+        this._closeButton.remove_all_transitions();
+        if (!animate) {
+            this._closeButton.opacity = 0;
+            this._closeButton.hide();
+            return;
+        }
+        this._closeButton.ease({
+            opacity: 0,
+            duration: CLOSE_BUTTON_FADE_MS,
+            mode: Clutter.AnimationMode.EASE_OUT_QUAD,
+            onStopped: (isFinished) => {
+                if (isFinished && !this._destroyed && !this._closeButtonVisible)
+                    this._closeButton.hide();
+            },
         });
     }
 
@@ -301,15 +401,17 @@ const MiniatureClickOverlay = GObject.registerClass({
         this._hoverRestId = 0;
     }
 
-    // set_size takes hold on the next layout pass, so a size ease leaves BinLayout's centered icon
+    // set_size takes hold on the next layout pass, so a size ease leaves aligned children
     // a frame behind; the translation closes that gap per paint.
     alignToFrame(x, y, width, height) {
         if (this._destroyed) return;
         this.set_position(x, y);
         this.set_size(width, height);
-        if (!this._icon) return;
         const [allocW, allocH] = this.allocation.get_size();
-        this._icon.set_translation((width - allocW) / 2, (height - allocH) / 2, 0);
+        if (this._icon)
+            this._icon.set_translation((width - allocW) / 2, (height - allocH) / 2, 0);
+        if (this._closeButton && this._closeButtonSide === St.Side.RIGHT)
+            this._closeButton.set_translation(width - allocW, 0, 0);
     }
 
     showIcon(duration) {
@@ -365,13 +467,18 @@ const MiniatureClickOverlay = GObject.registerClass({
         if (suppressed) this._iconSuppressReasons.add(reason);
         else this._iconSuppressReasons.delete(reason);
 
-        if (this._iconSuppressReasons.size > 0) this.hideIcon();
-        else this.showIcon(0);
+        if (this._iconSuppressReasons.size > 0) {
+            this.hideIcon();
+            this._hideCloseButton(false);
+        } else {
+            this.showIcon(0);
+        }
     }
 
     fadeOutAndDestroy(duration) {
         if (this._destroyed) return;
         this.reactive = false;
+        this._hideCloseButton(false);
         this._cancelHoverRest();
         this._cancelIconDelay();
         if (!this._icon || this._icon.opacity === 0 || duration <= 0) {
